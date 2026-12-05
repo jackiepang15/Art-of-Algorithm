@@ -17,19 +17,18 @@ and ``black_cells`` coordinates as JSON.
 The results are also written as JSON beside the input image, using the same
 filename with a ``.json`` extension. Use ``--output`` (or ``-o``) to choose a
 different output file. During a normal run, the command line shows only progress
-for the four main steps and per-board processing status. A warning is printed
-if a card number cannot be read, but its board layout is still included. Use
-``--json`` to additionally print JSON to standard output.
+status. A warning is printed if a card number cannot be read, but its board
+layout is still included. Use ``--json`` to additionally print JSON to standard
+output.
 If the input filename contains a range such as ``67-85``, OCR readings outside
 that range are ignored to help resolve ambiguous digits.
 
-Dependencies: ``opencv-python-headless``, ``numpy``, and ``pytesseract`` (listed
-in the project's requirements.txt), plus the Tesseract OCR executable. Install
-Python dependencies with ``python -m pip install -r requirements.txt``. Set
-``TESSERACT_CMD`` if Tesseract is not available on PATH or in a common install
-location. The detector finds boards from edges and contours, corrects
-perspective, reads the repeated red card labels, samples the centers of the 8x8
-cells, and uses local brightness estimates to classify obstacles.
+Dependencies: ``opencv-python-headless``, ``numpy``, ``tesserocr``, and
+``Pillow`` (listed in the project's requirements.txt). Install Python
+dependencies with ``python -m pip install -r requirements.txt``. The detector
+finds boards from edges and contours, corrects perspective, reads the repeated
+red card labels, samples the centers of the 8x8 cells, and uses local brightness
+estimates to classify obstacles.
 """
 
 import argparse
@@ -38,131 +37,50 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import os
 import re
-import shutil
 import sys
 from pathlib import Path
 
 import cv2
 import numpy as np
-import pytesseract
 import tesserocr
 from PIL import Image
 
 # A 480px square gives each of the eight cells 60px for robust center sampling
 # while keeping perspective rectification inexpensive.
 CARD_SIZE = 480
-# Keep the progress counter aligned with the four user-visible pipeline stages.
-TOTAL_STEPS = 4
 # OCR needs the card border as well as the board: the 520px board is placed with
 # 120px of margin on each side so labels remain inside the 760px warped image.
 CARD_WARP_SIZE = 760
 # The puzzle format specifies exactly six blocked cells on every board.
 BLACK_CELL_COUNT = 6
-# These segmentation modes cover the observed label shapes: words, sparse text,
-# single characters, and lines. They are tried in stages to avoid needless OCR.
-OCR_PAGE_SEGMENTATION_MODES = {
-    "7": tesserocr.PSM.SINGLE_LINE,
-    "8": tesserocr.PSM.SINGLE_WORD,
-    "10": tesserocr.PSM.SINGLE_CHAR,
-    "11": tesserocr.PSM.SPARSE_TEXT,
-    "13": tesserocr.PSM.RAW_LINE,
-}
-
-
-def configure_tesseract() -> None:
-    """Configure Tesseract from the environment, PATH, or common install paths."""
-    candidates = []
-    configured = os.getenv("TESSERACT_CMD")
-    if configured:
-        candidates.append(configured)
-    executable = shutil.which("tesseract")
-    if executable:
-        candidates.append(executable)
-    candidates.extend(
-        [
-            r"C:\Program Files\Tesseract-OCR\tesseract.exe",
-            r"C:\Program Files (x86)\Tesseract-OCR\tesseract.exe",
-            r"D:\portable\msys64\usr\bin\tesseract.exe",
-            r"D:\portable\msys64\ucrt64\bin\tesseract.exe",
-            "/usr/bin/tesseract",
-            "/usr/local/bin/tesseract",
-        ]
-    )
-    for candidate in candidates:
-        executable_path = Path(candidate).expanduser()
-        if executable_path.is_file():
-            pytesseract.pytesseract.tesseract_cmd = str(executable_path)
-            break
-    else:
-        raise RuntimeError(
-            "Tesseract OCR was not found. Install Tesseract or set TESSERACT_CMD."
-        )
-
-    tessdata = Path(__file__).resolve().parent / "tessdata"
-    if (tessdata / "eng.traineddata").is_file():
-        os.environ.setdefault("TESSDATA_PREFIX", str(tessdata))
 
 
 def create_ocr_api() -> tesserocr.PyTessBaseAPI:
-    """Create a reusable OCR engine backed by the available English data."""
-    data_candidates = [
-        Path(__file__).resolve().parent / "tessdata",
-    ]
-    configured_data = os.getenv("TESSDATA_PREFIX")
-    if configured_data:
-        configured_path = Path(configured_data).expanduser()
-        data_candidates.extend(
-            [configured_path, configured_path / "tessdata"]
-        )
-
-    executable = Path(pytesseract.pytesseract.tesseract_cmd).resolve()
-    data_candidates.extend(
-        [
-            executable.parent / "tessdata",
-            executable.parent.parent / "share" / "tessdata",
-        ]
+    """Create a reusable digit-only OCR engine backed by the bundled tessdata."""
+    tessdata = Path(__file__).resolve().parent / "tessdata"
+    kwargs = (
+        {"path": str(tessdata)}
+        if (tessdata / "eng.traineddata").is_file()
+        else {}
     )
-    tessdata_path = next(
-        (
-            candidate
-            for candidate in data_candidates
-            if (candidate / "eng.traineddata").is_file()
-        ),
-        None,
-    )
-    if tessdata_path is None:
-        raise RuntimeError(
-            "English Tesseract data (eng.traineddata) could not be located."
-        )
-
-    api = tesserocr.PyTessBaseAPI(path=str(tessdata_path), lang="eng")
+    api = tesserocr.PyTessBaseAPI(lang="eng", **kwargs)
     api.SetVariable("tessedit_char_whitelist", "0123456789")
     return api
 
 
 def image_to_string(
-    image: np.ndarray, config: str, api: tesserocr.PyTessBaseAPI
+    api: tesserocr.PyTessBaseAPI, image: np.ndarray, psm: int
 ) -> str:
     """Recognize a digit crop using a reusable Tesseract API instance."""
-    match = re.search(r"--psm\s+(\d+)", config)
-    if match is None:
-        raise ValueError(f"OCR page segmentation mode is missing: {config}")
-    try:
-        api.SetPageSegMode(OCR_PAGE_SEGMENTATION_MODES[match.group(1)])
-    except KeyError as exc:
-        raise ValueError(f"Unsupported OCR page segmentation mode: {config}") from exc
-
+    api.SetPageSegMode(psm)
     api.ClearAdaptiveClassifier()
-    image_array = np.asarray(image)
-    if image_array.ndim == 3 and image_array.shape[2] == 3:
-        image_array = cv2.cvtColor(image_array, cv2.COLOR_BGR2RGB)
-    api.SetImage(Image.fromarray(np.ascontiguousarray(image_array)))
+    api.SetImage(Image.fromarray(np.ascontiguousarray(image)))
     return api.GetUTF8Text()
 
 
-def report_progress(step: int, status: str) -> None:
+def report_progress(status: str) -> None:
     """Print one progress update to standard error."""
-    print(f"Progress {step}/{TOTAL_STEPS}: {status}", file=sys.stderr, flush=True)
+    print(status, file=sys.stderr, flush=True)
 
 
 def order_corners(points: np.ndarray) -> np.ndarray:
@@ -279,6 +197,8 @@ def detect_boards(image: np.ndarray) -> list[np.ndarray]:
     gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
     # Blur and close small print gaps for board detection; use a lighter blur
     # for corner-refinement evidence so weak board edges are not erased.
+    # Canny thresholds retain the printed outer edge while suppressing paper
+    # texture; the 5px close kernel reconnects short breaks in that edge.
     edges = cv2.Canny(cv2.GaussianBlur(gray, (5, 5), 0), 25, 90)
     kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))
     edges = cv2.morphologyEx(edges, cv2.MORPH_CLOSE, kernel)
@@ -340,11 +260,10 @@ def detect_boards(image: np.ndarray) -> list[np.ndarray]:
         # Partial contours inside a card can resemble smaller square boards.
         # Real cards in one photo have comparable sizes, so reject candidates
         # substantially smaller than the median detected card.
+        # Retain candidates at least 70% of the median to remove nested
+        # cell/frame contours without excluding smaller real cards.
         minimum_board_size = max(
-            min_side,
-            # Retain candidates at least 70% of the median to remove nested
-            # cell/frame contours without excluding smaller real cards.
-            float(np.median([board[3] for board in boards])) * 0.7
+            min_side, float(np.median([board[3] for board in boards])) * 0.7
         )
         boards = [board for board in boards if board[3] >= minimum_board_size]
         sorted_sizes = sorted((board[3] for board in boards), reverse=True)
@@ -414,6 +333,50 @@ def rectify_board(image: np.ndarray, corners: np.ndarray) -> np.ndarray:
     return cv2.warpPerspective(image, transform, (CARD_SIZE, CARD_SIZE))
 
 
+def add_token_votes(
+    text: str, number_range: tuple[int, int] | None, votes: Counter[int]
+) -> None:
+    """Count two-digit readings, splitting longer tokens into overlapping pairs."""
+    for token in re.findall(r"\d+", text):
+        candidates = (
+            [int(token)]
+            if len(token) == 2
+            else [
+                int(token[index:index + 2])
+                for index in range(len(token) - 1)
+            ]
+            if number_range is not None and len(token) > 2
+            else []
+        )
+        for candidate in candidates:
+            if number_range is None or number_range[0] <= candidate <= number_range[1]:
+                votes[candidate] += 1
+
+
+def unique_majority(votes: Counter[int]) -> int | None:
+    """Return the most common number if it is the unique maximum."""
+    if not votes:
+        return None
+    number, count = votes.most_common(1)[0]
+    if sum(value == count for value in votes.values()) != 1:
+        return None
+    return number
+
+
+def edge_orientations(label: np.ndarray, edge: str) -> list[np.ndarray]:
+    """Return the label upright first, then its alternative rotation."""
+    rotations = {
+        "top": (None,),
+        "bottom": (cv2.ROTATE_180,),
+        "left": (cv2.ROTATE_90_CLOCKWISE, cv2.ROTATE_90_COUNTERCLOCKWISE),
+        "right": (cv2.ROTATE_90_COUNTERCLOCKWISE, cv2.ROTATE_90_CLOCKWISE),
+    }[edge]
+    return [
+        label if rotation is None else cv2.rotate(label, rotation)
+        for rotation in rotations
+    ]
+
+
 def read_card_number_votes(
     image: np.ndarray,
     corners: np.ndarray,
@@ -453,6 +416,8 @@ def read_card_number_votes(
         cv2.getStructuringElement(cv2.MORPH_RECT, (7, 7)),
     )
     component_count, _, stats, _ = cv2.connectedComponentsWithStats(red)
+    # Expected centers of the four printed labels in the warped-card coordinate
+    # system; each is centered along one of the card's four borders.
     edge_centers = {
         "top": (380, 80),
         "bottom": (380, 680),
@@ -485,72 +450,28 @@ def read_card_number_votes(
             max(0, y - padding):min(CARD_WARP_SIZE, y + height + padding),
             max(0, x - padding):min(CARD_WARP_SIZE, x + width + padding),
         ]
-        if edge == "top":
-            orientations = [label]
-        elif edge == "bottom":
-            orientations = [cv2.rotate(label, cv2.ROTATE_180)]
-        elif edge == "left":
-            orientations = [
-                cv2.rotate(label, cv2.ROTATE_90_CLOCKWISE),
-                cv2.rotate(label, cv2.ROTATE_90_COUNTERCLOCKWISE),
-            ]
-        else:
-            orientations = [
-                cv2.rotate(label, cv2.ROTATE_90_CLOCKWISE),
-                cv2.rotate(label, cv2.ROTATE_90_COUNTERCLOCKWISE),
-            ]
-
-        label_votes = Counter()
-        # First use modes suited to a compact word or a sparse label; the
-        # broader fallback below is reserved for cards without a clear vote.
-        for page_segmentation_mode in (8, 11):
-            candidate_votes = Counter()
-            for oriented in orientations:
-                for channel in (0, 1):
-                    gray = cv2.resize(
-                        oriented[:, :, channel],
-                        None,
-                        # Fourfold enlargement gives the first OCR pass enough
-                        # glyph pixels without making every crop excessively large.
-                        fx=4,
-                        fy=4,
-                        interpolation=cv2.INTER_CUBIC,
-                    )
-                    _, binary = cv2.threshold(
-                        gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU
-                    )
-                    text = image_to_string(
-                        255 - binary,
-                        config=(
-                            f"--psm {page_segmentation_mode} "
-                            "-c tessedit_char_whitelist=0123456789"
-                        ),
-                        api=ocr_api,
-                    )
-                    for token in re.findall(r"\d+", text):
-                        candidates = (
-                            [int(token)]
-                            if len(token) == 2
-                            else [
-                                int(token[index:index + 2])
-                                for index in range(len(token) - 1)
-                            ]
-                            if number_range is not None and len(token) > 2
-                            else []
-                        )
-                        for candidate in candidates:
-                            if (
-                                number_range is None
-                                or number_range[0] <= candidate <= number_range[1]
-                            ):
-                                candidate_votes[candidate] += 1
-            if candidate_votes:
-                number, count = candidate_votes.most_common(1)[0]
-                if sum(value == count for value in candidate_votes.values()) == 1:
-                    label_votes[number] = count
-                    break
-        if label_votes:
-            votes[label_votes.most_common(1)[0][0]] += 1
+        candidate_votes = Counter()
+        for oriented in edge_orientations(label, edge):
+            gray = cv2.resize(
+                oriented[:, :, 0],
+                None,
+                # Fourfold enlargement gives the OCR pass enough glyph
+                # pixels without making every crop excessively large.
+                fx=4,
+                fy=4,
+                interpolation=cv2.INTER_CUBIC,
+            )
+            _, binary = cv2.threshold(
+                gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU
+            )
+            add_token_votes(
+                image_to_string(ocr_api, 255 - binary, 8),
+                number_range,
+                candidate_votes,
+            )
+        number = unique_majority(candidate_votes)
+        if number is not None:
+            votes[number] += 1
 
     if not votes or max(votes.values(), default=0) <= 1:
         # Two overlapping strips per side accommodate label placement shifts
@@ -566,20 +487,7 @@ def read_card_number_votes(
             first_label = None
             for left, top, right, bottom in regions:
                 label = card[top:bottom, left:right]
-                if edge == "bottom":
-                    orientations = [cv2.rotate(label, cv2.ROTATE_180)]
-                elif edge == "left":
-                    orientations = [
-                        cv2.rotate(label, cv2.ROTATE_90_CLOCKWISE),
-                        cv2.rotate(label, cv2.ROTATE_90_COUNTERCLOCKWISE),
-                    ]
-                elif edge == "right":
-                    orientations = [
-                        cv2.rotate(label, cv2.ROTATE_90_COUNTERCLOCKWISE),
-                        cv2.rotate(label, cv2.ROTATE_90_CLOCKWISE),
-                    ]
-                else:
-                    orientations = [label]
+                orientations = edge_orientations(label, edge)
                 if first_label is None:
                     first_label = orientations[0]
 
@@ -591,40 +499,21 @@ def read_card_number_votes(
                         fy=5,
                         interpolation=cv2.INTER_CUBIC,
                     )
-                    # Try line, word, and raw-line segmentation because fallback
-                    # strips may contain different amounts of surrounding text.
-                    for page_segmentation_mode in (7, 8, 13):
-                        text = image_to_string(
-                            gray_label,
-                            config=(
-                                f"--psm {page_segmentation_mode} "
-                                "-c tessedit_char_whitelist=0123456789"
+                    # Line and word segmentation cover the strip layouts found
+                    # around the fallback crops.
+                    for page_segmentation_mode in (7, 8):
+                        add_token_votes(
+                            image_to_string(
+                                ocr_api, gray_label, page_segmentation_mode
                             ),
-                            api=ocr_api,
+                            number_range,
+                            candidate_votes,
                         )
-                        for token in re.findall(r"\d+", text):
-                            candidates = (
-                                [int(token)]
-                                if len(token) == 2
-                                else [
-                                    int(token[index:index + 2])
-                                    for index in range(len(token) - 1)
-                                ]
-                                if number_range is not None and len(token) > 2
-                                else []
-                            )
-                            for candidate in candidates:
-                                if (
-                                    number_range is None
-                                    or number_range[0] <= candidate <= number_range[1]
-                                ):
-                                    candidate_votes[candidate] += 1
 
-            if candidate_votes:
-                number, count = candidate_votes.most_common(1)[0]
-                if sum(value == count for value in candidate_votes.values()) == 1:
-                    votes[number] += 1
-                    continue
+            number = unique_majority(candidate_votes)
+            if number is not None:
+                votes[number] += 1
+                continue
 
             label = first_label
             if label is None:
@@ -642,6 +531,8 @@ def read_card_number_votes(
                 green, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU
             )
             height, width = binary.shape
+            # 8-connectivity joins diagonally touching pixels in printed digits;
+            # the resulting components are then filtered by their proportions.
             component_count, _, component_stats, _ = (
                 cv2.connectedComponentsWithStats(binary, 8)
             )
@@ -651,8 +542,8 @@ def read_card_number_votes(
                     for x, y, component_width, component_height, area
                     in component_stats[1:component_count]
                     if (
-                                    # The height, width, area, and horizontal-center ratios
-                                    # isolate two glyphs from border fragments and specks.
+                        # The height, width, area, and horizontal-center ratios
+                        # isolate two glyphs from border fragments and specks.
                         0.30 * height <= component_height <= 0.95 * height
                         and component_width <= 0.42 * width
                         and area >= 0.006 * height * width
@@ -690,12 +581,7 @@ def read_card_number_votes(
                     interpolation=cv2.INTER_CUBIC,
                 )
                 text = image_to_string(
-                    255 - normalized_digit,
-                    config=(
-                        "--psm 10 "
-                        "-c tessedit_char_whitelist=0123456789"
-                    ),
-                    api=ocr_api,
+                    ocr_api, 255 - normalized_digit, 10
                 ).strip()
                 if not re.fullmatch(r"\d", text):
                     digits = []
@@ -767,18 +653,9 @@ def resolve_card_numbers(
             continue
 
         highest_count = max(candidates.values())
-        highest = [
-            number for number, count in candidates.items() if count == highest_count
-        ]
-        if len(highest) > 1 and parity is not None:
-            same_parity = [number for number in highest if number % 2 == parity]
-            if len(same_parity) == 1:
-                highest = same_parity
-
         ordered = sorted(
             candidates,
             key=lambda number: (
-                number not in highest,
                 -candidates[number],
                 number % 2 != parity if parity is not None else False,
                 number,
@@ -841,6 +718,8 @@ def detect_inset_grid_bounds(gray: np.ndarray) -> tuple[int, int, int, int] | No
     candidates = []
 
     for contour in contours:
+        # Reject small internal contours while allowing an incomplete grid
+        # frame to cover only about a third of the rectified board.
         if cv2.contourArea(contour) < gray.size * 0.35:
             continue
         perimeter = cv2.arcLength(contour, True)
@@ -877,10 +756,8 @@ def extract_black_cells(board: np.ndarray) -> tuple[list[str], list[tuple[int, i
     patch in each cell to avoid grid lines. Sample the full rectified grid when
     no card border remains, detecting an inset square grid frame from its edges
     when present. Combine local brightness and tile-outline evidence to reduce
-    the effect of shadows, glare, and adjacent obstacle cells. A moderately
-    contrasting cell between two stronger cells in the same row or column is
-    promoted to preserve continuous obstacle runs. The challenge boards have
-    six blocked cells, so return the six strongest scores.
+    the effect of shadows, glare, and adjacent obstacle cells. The challenge
+    boards have six blocked cells, so return the six strongest scores.
     """
     gray = cv2.cvtColor(board, cv2.COLOR_BGR2GRAY)
     hsv = cv2.cvtColor(board, cv2.COLOR_BGR2HSV)
@@ -896,6 +773,8 @@ def extract_black_cells(board: np.ndarray) -> tuple[list[str], list[tuple[int, i
     # These coverage cutoffs distinguish a remaining colored card frame from
     # isolated colored print; a purple-specific test is stricter than saturation.
     if np.mean(purple_border > 0) > 0.1 or np.mean(saturated_border) > 0.2:
+        # Exclude the colored frame while leaving the printed grid interior:
+        # the card frame leaves 8% side and 10% top/bottom margins here.
         left, top, right, bottom = 0.08, 0.10, 0.92, 0.90
         if np.mean(purple_border > 0) <= 0.1:
             # Inspect an 8% strip on each edge to identify a one-sided frame.
@@ -907,6 +786,8 @@ def extract_black_cells(board: np.ndarray) -> tuple[list[str], list[tuple[int, i
             if max(left_color, right_color) > 0.35 and min(
                 left_color, right_color
             ) < 0.35 * max(left_color, right_color):
+                # When only one side contains the frame, omit that 12.5% strip
+                # instead of shrinking both sides and shifting cell centers.
                 if left_color < right_color:
                     left, right = 0.0, 0.875
                 else:
@@ -918,6 +799,7 @@ def extract_black_cells(board: np.ndarray) -> tuple[list[str], list[tuple[int, i
             if max(top_color, bottom_color) > 0.35 and min(
                 top_color, bottom_color
             ) < 0.35 * max(top_color, bottom_color):
+                # Apply the same one-sided crop logic to a top/bottom frame.
                 if top_color < bottom_color:
                     top, bottom = 0.0, 0.875
                 else:
@@ -1005,56 +887,6 @@ def extract_black_cells(board: np.ndarray) -> tuple[list[str], list[tuple[int, i
     # contrast adds support when shadows or neighboring tiles weaken that signal.
     obstacle_score = local_contrast + 0.5 * axis_contrast
 
-    strongest_cells = sorted(
-        (
-            (float(obstacle_score[row, column]), row, column)
-            for row in range(8)
-            for column in range(8)
-        ),
-        key=lambda cell: (-cell[0], cell[1], cell[2]),
-    )[:BLACK_CELL_COUNT]
-    strongest_positions = {
-        (row, column) for _, row, column in strongest_cells
-    }
-    for row in range(8):
-        for column in range(8):
-            if (row, column) in strongest_positions:
-                continue
-            opposite_pairs = []
-            if (
-                0 < row < 7
-                and (row - 1, column) in strongest_positions
-                and (row + 1, column) in strongest_positions
-            ):
-                opposite_pairs.append(
-                    (
-                        obstacle_score[row - 1, column],
-                        obstacle_score[row + 1, column],
-                    )
-                )
-            if (
-                0 < column < 7
-                and (row, column - 1) in strongest_positions
-                and (row, column + 1) in strongest_positions
-            ):
-                opposite_pairs.append(
-                    (
-                        obstacle_score[row, column - 1],
-                        obstacle_score[row, column + 1],
-                    )
-                )
-            for first_score, second_score in opposite_pairs:
-                neighbor_score = min(first_score, second_score)
-                # Promote only a cell at least half as strong as the weaker
-                # flanking obstacle; +1 makes a promoted run continuous in rank.
-                if (
-                    neighbor_score > 0
-                    and obstacle_score[row, column] >= 0.5 * neighbor_score
-                ):
-                    obstacle_score[row, column] = max(
-                        obstacle_score[row, column], neighbor_score + 1
-                    )
-
     # A weak/missing printed inner outline is evidence for a filled tile. The
     # 0.08 cutoff and 10-point weight were regression-checked across all 84
     # boards, including the faint target outlines on boards 73 and 84.
@@ -1121,34 +953,35 @@ def main() -> int:
     if args.image.resolve() == output_path.resolve():
         parser.error("output file must not overwrite the input image")
 
-    report_progress(1, "Loading image...")
+    report_progress("Loading image...")
     image_data = np.fromfile(str(args.image), dtype=np.uint8)
     image = cv2.imdecode(image_data, cv2.IMREAD_COLOR)
     if image is None:
-        report_progress(1, "Failed to decode image.")
+        report_progress("Failed to decode image.")
         print(f"Error: could not decode image: {args.image}", file=sys.stderr)
         return 1
-    report_progress(1, "Image loaded.")
+    report_progress("Image loaded.")
 
-    report_progress(2, "Detecting boards...")
+    report_progress("Detecting boards...")
     detections = detect_boards(image)
     if not detections:
-        report_progress(2, "No boards detected.")
+        report_progress("No boards detected.")
         print("Error: no Mondrian Blocks boards detected.", file=sys.stderr)
         return 1
-    report_progress(2, f"Detected {len(detections)} board(s).")
+    report_progress(f"Detected {len(detections)} board(s).")
 
     try:
-        configure_tesseract()
+        with create_ocr_api():
+            pass
     except RuntimeError as exc:
-        report_progress(3, "Tesseract OCR is unavailable.")
+        report_progress("Tesseract OCR is unavailable.")
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 
     number_range = parse_number_range(args.image)
-    board_results: list[
-        tuple[Counter[int], list[str], list[tuple[int, int]], str | None] | None
-    ] = [None] * len(detections)
+    board_results: dict[
+        int, tuple[Counter[int], list[str], list[tuple[int, int]], str | None]
+    ] = {}
 
     def process_board(
         index: int, corners: np.ndarray
@@ -1159,7 +992,7 @@ def main() -> int:
                 number_votes = read_card_number_votes(
                     image, corners, number_range, ocr_api=ocr_api
                 )
-        except (ValueError, RuntimeError, pytesseract.TesseractError) as exc:
+        except RuntimeError as exc:
             number_votes = Counter()
             number_warning = str(exc)
         board = rectify_board(image, corners)
@@ -1170,7 +1003,6 @@ def main() -> int:
     # workload; cap by both available CPUs and the number of detected boards.
     worker_count = min(len(detections), max(1, min(4, os.cpu_count() or 1)))
     report_progress(
-        3,
         f"Processing {len(detections)} board(s) with {worker_count} workers...",
     )
     completed = 0
@@ -1180,14 +1012,9 @@ def main() -> int:
             for index, corners in enumerate(detections)
         ]
         for future in as_completed(futures):
-            try:
-                index, number_votes, layout, black_cells, number_warning = (
-                    future.result()
-                )
-            except pytesseract.TesseractNotFoundError as exc:
-                report_progress(3, "Failed to process a board.")
-                print(f"Error: {exc}", file=sys.stderr)
-                return 1
+            index, number_votes, layout, black_cells, number_warning = (
+                future.result()
+            )
             board_results[index] = (
                 number_votes,
                 layout,
@@ -1196,26 +1023,20 @@ def main() -> int:
             )
             completed += 1
             report_progress(
-                3,
                 f"Processed {completed}/{len(detections)} board(s) "
                 f"(detected board {index + 1}).",
             )
 
-    if any(result is None for result in board_results):
-        report_progress(3, "Not all detected boards were processed.")
-        print("Error: one or more boards were not processed.", file=sys.stderr)
-        return 1
+    ordered_results = [board_results[index] for index in range(len(detections))]
     card_numbers = resolve_card_numbers(
-        [result[0] for result in board_results if result is not None],
+        [result[0] for result in ordered_results],
         number_range,
     )
 
     puzzles = []
     for index, (card_number, result) in enumerate(
-        zip(card_numbers, board_results), start=1
+        zip(card_numbers, ordered_results), start=1
     ):
-        if result is None:
-            continue
         number_votes, layout, black_cells, number_warning = result
         if card_number is None:
             if number_warning:
@@ -1240,7 +1061,7 @@ def main() -> int:
                 "black_cells": [list(cell) for cell in black_cells],
             }
         )
-    report_progress(3, f"Recognized all {len(detections)} board(s).")
+    report_progress(f"Recognized all {len(detections)} board(s).")
 
     puzzles.sort(
         key=lambda puzzle: (
@@ -1252,15 +1073,15 @@ def main() -> int:
         puzzle["puzzle_index"] = index
 
     json_output = json.dumps(puzzles, ensure_ascii=False, indent=2)
-    report_progress(4, f"Writing JSON to {output_path}...")
+    report_progress(f"Writing JSON to {output_path}...")
     try:
         output_path.write_text(json_output + "\n", encoding="utf-8")
     except OSError as exc:
-        report_progress(4, "Failed to write JSON output.")
+        report_progress("Failed to write JSON output.")
         print(f"Error: could not write output file {output_path}: {exc}", file=sys.stderr)
         return 1
-    report_progress(4, f"JSON output saved to {output_path}.")
-    report_progress(TOTAL_STEPS, "Complete.")
+    report_progress(f"JSON output saved to {output_path}.")
+    report_progress("Complete.")
 
     if args.json:
         print(json_output)

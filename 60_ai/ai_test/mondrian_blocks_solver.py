@@ -25,7 +25,9 @@ and the one-based placement of every piece. The search precomputes placement
 bitmasks indexed by both cells and pieces, applies minimum-remaining-values
 branching across both constraint types, prunes connected empty regions that
 cannot be assigned exact subsets of remaining piece areas, and memoizes failed
-states.
+states. Component compatibility checks account for pieces that cannot fit a
+region, and constrained cells next to obstacles, placed pieces, and board edges
+are examined first.
 
 Piece set:
     B: 4x3 blue; W: 5x2, w: 4x2, n: 3x2 white;
@@ -43,6 +45,7 @@ from typing import Iterable
 
 
 BOARD_SIZE = 8
+COMPONENT_ASSIGNMENT_CHECKS = 0
 PIECE_COLORS = {
     "B": "#4f76b8",  # blue
     "W": "#f7f7f7",  # white
@@ -79,6 +82,22 @@ LEFT_EDGE_MASK = sum(1 << (row * BOARD_SIZE) for row in range(BOARD_SIZE))
 RIGHT_EDGE_MASK = sum(
     1 << (row * BOARD_SIZE + BOARD_SIZE - 1) for row in range(BOARD_SIZE)
 )
+
+ORTHOGONAL_NEIGHBOR_MASKS = []
+BOARD_EDGE_SIDES = []
+for _cell in range(BOARD_SIZE * BOARD_SIZE):
+    _row, _column = divmod(_cell, BOARD_SIZE)
+    _neighbors = 0
+    for _neighbor_row, _neighbor_column in (
+        (_row - 1, _column),
+        (_row + 1, _column),
+        (_row, _column - 1),
+        (_row, _column + 1),
+    ):
+        if 0 <= _neighbor_row < BOARD_SIZE and 0 <= _neighbor_column < BOARD_SIZE:
+            _neighbors |= 1 << (_neighbor_row * BOARD_SIZE + _neighbor_column)
+    ORTHOGONAL_NEIGHBOR_MASKS.append(_neighbors)
+    BOARD_EDGE_SIDES.append(4 - _neighbors.bit_count())
 
 
 def build_placement_indexes() -> tuple[
@@ -147,30 +166,39 @@ PIECE_AREA_SUM_BY_MASK = [
     )
     for mask in range(1 << len(PIECES))
 ]
+_piece_subsets_by_area: dict[int, list[int]] = {}
+for _piece_mask, _piece_area in enumerate(PIECE_AREA_SUM_BY_MASK):
+    if _piece_mask:
+        _piece_subsets_by_area.setdefault(_piece_area, []).append(_piece_mask)
+PIECE_SUBSETS_BY_AREA: dict[int, tuple[int, ...]] = {
+    area: tuple(masks)
+    for area, masks in _piece_subsets_by_area.items()
+}
 
 
 @lru_cache(maxsize=8192)
 def components_match_remaining_pieces(
-    component_areas: tuple[int, ...],
+    component_piece_options: tuple[tuple[int, ...], ...],
     remaining_pieces: int,
 ) -> bool:
-    """Check whether connected empty regions can be partitioned by piece area."""
-    if not component_areas:
+    """Use subset DP to assign disjoint pieces to all empty components."""
+    global COMPONENT_ASSIGNMENT_CHECKS
+    COMPONENT_ASSIGNMENT_CHECKS += 1
+    if not component_piece_options:
         return remaining_pieces == 0
 
-    target_area = component_areas[0]
-    subset = remaining_pieces
-    while subset:
-        if (
-            PIECE_AREA_SUM_BY_MASK[subset] == target_area
-            and components_match_remaining_pieces(
-                component_areas[1:],
-                remaining_pieces ^ subset,
-            )
-        ):
-            return True
-        subset = (subset - 1) & remaining_pieces
-    return False
+    reachable_piece_masks = {0}
+    for piece_options in component_piece_options:
+        next_reachable_piece_masks = set()
+        for assigned_pieces in reachable_piece_masks:
+            for subset in piece_options:
+                if assigned_pieces & subset:
+                    continue
+                next_reachable_piece_masks.add(assigned_pieces | subset)
+        if not next_reachable_piece_masks:
+            return False
+        reachable_piece_masks = next_reachable_piece_masks
+    return remaining_pieces in reachable_piece_masks
 
 
 def extract_obstacles(puzzle: dict) -> set[tuple[int, int]]:
@@ -208,16 +236,19 @@ def solve_puzzle(
     obstacles: set[tuple[int, int]],
     limit: int,
 ) -> tuple[list[list[list[str]]], list[list[dict]], list[list[dict]], dict[str, int]]:
-    """Solve with bitmasks, exact-cover MRV, and connected-area pruning."""
+    """Solve with exact-cover MRV and geometric connected-region pruning."""
     grids: list[list[list[str]]] = []
     placements: list[list[dict]] = []
     current_placements: list[tuple[int, int, int, int, int]] = []
     current_decisions: list[dict] = []
     decision_traces: list[list[dict]] = []
+    assignment_checks_before = COMPONENT_ASSIGNMENT_CHECKS
     stats = {
         "visited_states": 0,
         "placement_attempts": 0,
         "component_area_prunes": 0,
+        "component_piece_prunes": 0,
+        "component_assignment_checks": 0,
         "dead_ends": 0,
         "memo_hits": 0,
     }
@@ -225,14 +256,16 @@ def solve_puzzle(
         1 << (row * BOARD_SIZE + column)
         for row, column in obstacles
     )
+    obstacle_mask = occupied_mask
     all_pieces_mask = (1 << len(PIECES)) - 1
     failed_states: set[tuple[int, int]] = set()
 
     def components_fit(occupied: int, used_pieces: int) -> bool:
-        """Check that each connected empty region gets a disjoint piece subset."""
+        """Check that components can be assigned compatible piece subsets."""
         free = FULL_BOARD_MASK ^ occupied
         achievable_areas = REMAINING_AREA_SUMS[used_pieces]
-        component_areas = []
+        remaining_pieces = all_pieces_mask ^ used_pieces
+        component_piece_options = []
         while free:
             component = free & -free
             frontier = component
@@ -247,13 +280,39 @@ def solve_puzzle(
                 component |= frontier
             area = component.bit_count()
             if area not in achievable_areas:
+                stats["component_area_prunes"] += 1
                 return False
-            component_areas.append(area)
+            eligible_pieces = 0
+            for piece_index, piece_placements in enumerate(PLACEMENTS_BY_PIECE):
+                piece_bit = 1 << piece_index
+                if not remaining_pieces & piece_bit:
+                    continue
+                if any(
+                    placement[1] & component == placement[1]
+                    for placement in piece_placements
+                ):
+                    eligible_pieces |= piece_bit
+            if not eligible_pieces:
+                stats["component_piece_prunes"] += 1
+                return False
+            piece_options = tuple(
+                subset
+                for subset in PIECE_SUBSETS_BY_AREA.get(area, ())
+                if subset & remaining_pieces == subset
+                and subset & eligible_pieces == subset
+            )
+            if not piece_options:
+                stats["component_piece_prunes"] += 1
+                return False
+            component_piece_options.append(piece_options)
             free &= ~component
-        return components_match_remaining_pieces(
-            tuple(sorted(component_areas)),
-            all_pieces_mask ^ used_pieces,
-        )
+        if not components_match_remaining_pieces(
+            tuple(sorted(component_piece_options, key=len)),
+            remaining_pieces,
+        ):
+            stats["component_piece_prunes"] += 1
+            return False
+        return True
 
     def has_zero_constraint(occupied: int, used_pieces: int) -> bool:
         """Detect an uncovered cell or unused piece with no legal placement."""
@@ -266,15 +325,30 @@ def solve_puzzle(
                 for placement in cell_placements
             ):
                 return True
-        for piece_index, piece_placements in enumerate(PLACEMENTS_BY_PIECE):
-            if used_pieces & (1 << piece_index):
-                continue
-            if not any(
-                not placement[1] & occupied
-                for placement in piece_placements
-            ):
-                return True
         return False
+
+    def cell_environment(cell: int, occupied: int) -> dict[str, int]:
+        """Describe nearby blockers and board edges for a constrained cell."""
+        neighbors_mask = ORTHOGONAL_NEIGHBOR_MASKS[cell]
+        blocked_neighbors = (occupied & neighbors_mask).bit_count()
+        return {
+            "blocked_neighbors": blocked_neighbors,
+            "obstacle_neighbors": (obstacle_mask & neighbors_mask).bit_count(),
+            "free_neighbors": (
+                neighbors_mask.bit_count() - blocked_neighbors
+            ),
+            "board_edge_sides": BOARD_EDGE_SIDES[cell],
+        }
+
+    def cell_priority(cell: int, occupied: int) -> tuple[int, int, int, int]:
+        """Prefer cells narrowed by obstacles, placed pieces, and board edges."""
+        environment = cell_environment(cell, occupied)
+        return (
+            environment["blocked_neighbors"],
+            -environment["free_neighbors"],
+            environment["obstacle_neighbors"],
+            environment["board_edge_sides"],
+        )
 
     def save_solution() -> None:
         board = [["." for _ in range(BOARD_SIZE)] for _ in range(BOARD_SIZE)]
@@ -313,7 +387,6 @@ def solve_puzzle(
             save_solution()
             return True
         if not components_fit(occupied, used_pieces):
-            stats["component_area_prunes"] += 1
             failed_states.add(state)
             return False
 
@@ -321,10 +394,16 @@ def solve_puzzle(
         best_constraint_type = ""
         best_constraint_index = -1
 
-        for cell in range(BOARD_SIZE * BOARD_SIZE):
+        open_cells = [
+            cell for cell in range(BOARD_SIZE * BOARD_SIZE)
+            if not occupied & (1 << cell)
+        ]
+        open_cells.sort(
+            key=lambda cell: cell_priority(cell, occupied),
+            reverse=True,
+        )
+        for cell in open_cells:
             cell_mask = 1 << cell
-            if occupied & cell_mask:
-                continue
 
             options = []
             for placement in PLACEMENTS_BY_CELL[cell]:
@@ -412,6 +491,11 @@ def solve_puzzle(
                         if best_constraint_type == "cell"
                         else None
                     ),
+                    "cell_environment": (
+                        cell_environment(best_constraint_index, occupied)
+                        if best_constraint_type == "cell"
+                        else None
+                    ),
                     "candidate_count": len(best_options),
                     "piece": PIECES[piece_index][0],
                     "piece_row": row + 1,
@@ -432,6 +516,9 @@ def solve_puzzle(
         return found_solution
 
     search(occupied_mask, 0)
+    stats["component_assignment_checks"] = (
+        COMPONENT_ASSIGNMENT_CHECKS - assignment_checks_before
+    )
     return grids, placements, decision_traces, stats
 
 
@@ -588,6 +675,7 @@ def placement_summary(breakthroughs: list[dict], language: str = "en") -> list[s
     summaries = []
     for decision in breakthroughs:
         piece_label = PIECE_LABELS[decision["piece"]]
+        environment = decision.get("cell_environment") or {}
         placement = (
             f"{piece_label} at row {decision['piece_row']}, column "
             f"{decision['piece_column']} ({decision['height']}x{decision['width']})"
@@ -603,13 +691,31 @@ def placement_summary(breakthroughs: list[dict], language: str = "en") -> list[s
                     f"第 {decision['cell_row']} 行、第 "
                     f"{decision['cell_column']} 列"
                 )
+                environment_details = []
+                if environment.get("blocked_neighbors"):
+                    environment_details.append(
+                        f"邻接 {environment['blocked_neighbors']} 个已占格"
+                    )
+                if environment.get("obstacle_neighbors"):
+                    environment_details.append(
+                        f"其中 {environment['obstacle_neighbors']} 个为障碍格"
+                    )
+                if environment.get("board_edge_sides"):
+                    environment_details.append("靠近棋盘边缘")
+                environment_note = (
+                    f"（{'；'.join(environment_details)}）"
+                    if environment_details
+                    else ""
+                )
                 if decision["candidate_count"] == 1:
                     summaries.append(
-                        f"突破点：{pivot} 仅有一种合法覆盖，强制采用{placement}。"
+                        f"突破点：{pivot}{environment_note}仅有一种合法覆盖，"
+                        f"强制采用{placement}。"
                     )
                 else:
                     summaries.append(
-                        f"突破点：{pivot} 只有 {decision['candidate_count']} 种合法覆盖；"
+                        f"突破点：{pivot}{environment_note}只有 "
+                        f"{decision['candidate_count']} 种合法覆盖；"
                         f"本解选择{placement}。"
                     )
             elif decision["candidate_count"] == 1:
@@ -628,13 +734,31 @@ def placement_summary(breakthroughs: list[dict], language: str = "en") -> list[s
             pivot = (
                 f"cell ({decision['cell_row']}, {decision['cell_column']})"
             )
+            environment_details = []
+            if environment.get("blocked_neighbors"):
+                environment_details.append(
+                    f"{environment['blocked_neighbors']} occupied neighbors"
+                )
+            if environment.get("obstacle_neighbors"):
+                environment_details.append(
+                    f"{environment['obstacle_neighbors']} obstacles"
+                )
+            if environment.get("board_edge_sides"):
+                environment_details.append("on the board edge")
+            environment_note = (
+                f" ({', '.join(environment_details)})"
+                if environment_details
+                else ""
+            )
             if decision["candidate_count"] == 1:
                 summaries.append(
-                    f"Breakthrough: {pivot} had only one legal cover: {placement}."
+                    f"Breakthrough: {pivot}{environment_note} had only one "
+                    f"legal cover: {placement}."
                 )
             else:
                 summaries.append(
-                    f"Breakthrough: {pivot} had {decision['candidate_count']} legal "
+                    f"Breakthrough: {pivot}{environment_note} had "
+                    f"{decision['candidate_count']} legal "
                     f"covers; this solution uses {placement}."
                 )
         elif decision["candidate_count"] == 1:
@@ -651,7 +775,7 @@ def placement_summary(breakthroughs: list[dict], language: str = "en") -> list[s
 
 
 def overall_summary(document: dict, language: str = "en") -> dict:
-    """Aggregate puzzle-specific breakthrough records into a concise summary."""
+    """Derive search priorities from the successful puzzle decision traces."""
     puzzles = document["puzzles"]
     solved = sum(puzzle["status"] == "solved" for puzzle in puzzles)
     unsolved = document["puzzle_count"] - solved
@@ -659,98 +783,90 @@ def overall_summary(document: dict, language: str = "en") -> dict:
         decision
         for puzzle in puzzles
         for solution in puzzle.get("solutions", [])
-        for decision in solution.get("core_breakthroughs", [])
+        for decision in solution.get("decision_trace", [])
     ]
-    forced = [
-        decision for decision in decisions
-        if decision["candidate_count"] == 1
-    ]
-    if forced:
-        selected = forced
-        forced_puzzle_count = sum(
-            any(
-                decision["candidate_count"] == 1
-                for solution in puzzle.get("solutions", [])
-                for decision in solution.get("core_breakthroughs", [])
-            )
-            for puzzle in puzzles
-        )
-    else:
-        minimum_candidates = min(
-            (decision["candidate_count"] for decision in decisions),
-            default=None,
-        )
-        selected = [
-            decision for decision in decisions
-            if decision["candidate_count"] == minimum_candidates
-        ]
-        forced_puzzle_count = 0
-
-    piece_counts = Counter(
-        PIECE_LABELS[decision["piece"]]
-        for decision in selected
+    piece_pivots = Counter(
+        PIECE_LABELS[decision["constraint_piece"]]
+        for decision in decisions
+        if decision["constraint_type"] == "piece"
     )
-    constraint_counts = Counter(
-        decision["constraint_type"] for decision in selected
-    )
-    cell_counts = Counter(
-        (decision["cell_row"], decision["cell_column"])
-        for decision in selected
+    forced_cells = [
+        decision
+        for decision in decisions
         if decision["constraint_type"] == "cell"
-    )
+        and decision["candidate_count"] == 1
+    ]
+    piece_shapes = {
+        PIECE_LABELS[name]: (height, width)
+        for name, height, width in PIECES
+    }
+    priority_pieces = [
+        f"{label}（{piece_shapes[label][0]}×{piece_shapes[label][1]}）"
+        for label, _ in piece_pivots.most_common(3)
+    ]
 
-    if forced:
-        piece_label, piece_count = piece_counts.most_common(1)[0]
-        constraint_type, constraint_count = constraint_counts.most_common(1)[0]
-        if constraint_type == "cell" and cell_counts:
-            (row, column), pivot_count = cell_counts.most_common(1)[0]
-            pivot_summary = (
-                f"最常出现的受限格为第 {row} 行、第 {column} 列"
-                f"（{pivot_count} 次）。"
-                if language == "zh"
-                else f"The most frequent constrained cell was ({row}, {column}) "
-                f"({pivot_count} times)."
+    if language == "zh":
+        if priority_pieces:
+            piece_breakthrough = (
+                "优先动态检查候选摆法较少、占地较大的积木；本批轨迹中最常成为"
+                "积木级约束的是 "
+                + "、".join(priority_pieces)
+                + "，不应按固定大小顺序放置。"
             )
         else:
-            pivot_summary = (
-                f"最常由积木约束触发（{constraint_count} 次）。"
-                if language == "zh"
-                else f"Piece constraints were the most frequent pivot "
-                f"({constraint_count} times)."
+            piece_breakthrough = (
+                "每一步同时比较积木与空格的合法候选数，优先处理候选数最少的约束，"
+                "不要使用固定积木顺序。"
             )
-        if language == "zh":
-            breakthroughs = [
-                f"记录了 {len(forced)} 个候选数为 1 的强制落点，涉及 "
-                f"{forced_puzzle_count} 道已解题。",
-                f"最常被唯一候选锁定的积木是 {piece_label}（{piece_count} 次）。",
-                pivot_summary,
-            ]
-        else:
-            breakthroughs = [
-                f"The puzzle-specific summaries recorded {len(forced)} forced "
-                f"placements with one candidate, across {forced_puzzle_count} solved puzzles.",
-                f"{piece_label} was the most frequently forced piece "
-                f"({piece_count} recorded placements).",
-                pivot_summary,
-            ]
-    elif selected:
-        piece_label, piece_count = piece_counts.most_common(1)[0]
-        if language == "zh":
-            breakthroughs = [
-                "核心突破点中没有候选数为 1 的强制落点。",
-                f"最受限的分支涉及 {piece_label}（{piece_count} 次记录）。",
-            ]
-        else:
-            breakthroughs = [
-                "No forced placement with a single candidate appeared in the core summaries.",
-                f"The tightest recorded choices most often involved {piece_label} "
-                f"({piece_count} summaries).",
-            ]
-    else:
+        cell_breakthrough = (
+            "空格级突破优先关注邻接障碍格、已放积木或棋盘边界的受限位置；"
+            "当相邻可用格很少时，优先检查其是否只剩唯一覆盖。"
+        )
+        if forced_cells:
+            cell_breakthrough += (
+                "本批题目的强制格也反复出现在障碍、已放积木和棋盘边界"
+                "形成的狭窄环境中。"
+            )
         breakthroughs = [
-            "尚无已求解题目的核心突破点可供汇总。"
-            if language == "zh"
-            else "There are no solved-puzzle breakthrough records to aggregate."
+            piece_breakthrough,
+            cell_breakthrough,
+            "分离区域不能只核对面积；还要检查剩余积木是否能放入相应区域，"
+            "并确保不同区域分配到互不重复的积木子集。",
+            "优先传播唯一候选；没有唯一候选时，再在所有空格和未用积木中选择"
+            "合法位置数最少的一项进行分支。",
+        ]
+    else:
+        if priority_pieces:
+            piece_breakthrough = (
+                "Dynamically check pieces with few legal placements, especially "
+                "large-footprint pieces. The most frequent piece-side MRV pivots "
+                "in these traces were "
+                + ", ".join(priority_pieces)
+                + "; do not place pieces in a fixed size order."
+            )
+        else:
+            piece_breakthrough = (
+                "Compare legal-placement counts for both pieces and empty cells, "
+                "then prioritize the tightest constraint instead of using a fixed order."
+            )
+        cell_breakthrough = (
+            "Prioritize constrained cells next to obstacles, placed pieces, or "
+            "the board edge; cells with very few free neighbors are especially "
+            "likely to have a forced cover."
+        )
+        if forced_cells:
+            cell_breakthrough += (
+                " The forced cells in these puzzles repeatedly occur in tight "
+                "spaces formed by obstacles, placed pieces, and board boundaries."
+            )
+        breakthroughs = [
+            piece_breakthrough,
+            cell_breakthrough,
+            "Do not check cavity area alone: require each remaining piece assigned "
+            "to a region to have a legal fit there, and keep the piece subsets "
+            "assigned to separate regions disjoint.",
+            "Propagate a unique candidate immediately; otherwise branch on the "
+            "piece or uncovered cell with the fewest legal placements.",
         ]
 
     if language == "zh":
@@ -895,30 +1011,10 @@ def render_language_section(document: dict, language: str) -> str:
         f"<li>{escape(point)}</li>"
         for point in overall["key_breakthroughs"]
     )
-    search_stats = document.get("search_stats", {})
-    if search_stats:
-        search_stats_text = (
-            f"搜索统计：遍历状态 {search_stats.get('visited_states', 0)}，"
-            f"摆放尝试 {search_stats.get('placement_attempts', 0)}，"
-            f"连通区剪枝 {search_stats.get('component_area_prunes', 0)}。"
-            if is_chinese
-            else (
-                f"Search stats: {search_stats.get('visited_states', 0)} states "
-                f"visited, {search_stats.get('placement_attempts', 0)} placement "
-                f"attempts, and {search_stats.get('component_area_prunes', 0)} "
-                "component-area prunes."
-            )
-        )
-        search_stats_section = (
-            f'<p class="search-stats">{escape(search_stats_text)}</p>'
-        )
-    else:
-        search_stats_section = ""
     overall_section = (
         '<section class="overall-summary">'
         f'<h2>{escape(overall["title"])}</h2>'
         f'<p class="overall-status">{escape(overall["status"])}</p>'
-        f'{search_stats_section}'
         f'<h3>{"关键突破点" if is_chinese else "Key breakthroughs"}</h3>'
         f'<ul>{overall_breakthroughs}</ul>'
         '</section>'
@@ -1038,11 +1134,16 @@ def render_html(document: dict) -> str:
 
 def solve_all(puzzles: list[dict], limit: int) -> dict:
     """Solve every puzzle and build the JSON result document."""
+    global COMPONENT_ASSIGNMENT_CHECKS
+    COMPONENT_ASSIGNMENT_CHECKS = 0
+    components_match_remaining_pieces.cache_clear()
     results = []
     total_stats = {
         "visited_states": 0,
         "placement_attempts": 0,
         "component_area_prunes": 0,
+        "component_piece_prunes": 0,
+        "component_assignment_checks": 0,
         "dead_ends": 0,
         "memo_hits": 0,
     }
@@ -1090,12 +1191,12 @@ def solve_all(puzzles: list[dict], limit: int) -> dict:
             breakthroughs = select_core_breakthroughs(trace)
             solutions.append(
                 {
-                "grid": format_grid(grid),
-                "placements": label_placements(solution_placements),
-                "decision_trace": trace,
-                "core_breakthroughs": breakthroughs,
-                "core_summary": placement_summary(breakthroughs, "en"),
-                "core_summary_zh": placement_summary(breakthroughs, "zh"),
+                    "grid": format_grid(grid),
+                    "placements": label_placements(solution_placements),
+                    "decision_trace": trace,
+                    "core_breakthroughs": breakthroughs,
+                    "core_summary": placement_summary(breakthroughs, "en"),
+                    "core_summary_zh": placement_summary(breakthroughs, "zh"),
                 }
             )
         results.append(

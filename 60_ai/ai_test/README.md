@@ -73,15 +73,20 @@ The solver precomputes each piece placement as a bitmask, indexed by both the
 cells it covers and the piece it uses. Exact-cover search applies
 minimum-remaining-values (MRV) across both uncovered cells and unused pieces,
 branching on whichever has fewer legal placements. After each placement, the
-solver checks whether the connected empty regions can be partitioned exactly
-among subsets of the remaining piece areas; impossible states are pruned, and
-failed search states are memoized.
+solver checks whether connected empty regions can be assigned disjoint subsets
+of remaining pieces, considering whether each piece has a legal placement
+inside each region. Cell pivots are ordered by obstacle adjacency, already
+occupied neighbors, and board-edge constraints. Impossible states are pruned,
+and failed search states are memoized.
 
 The JSON output includes aggregate and per-puzzle search counters:
 `visited_states` counts recursive states entered, `placement_attempts` counts
-candidate placements explored, `component_area_prunes` counts states rejected
-by the connected-region area check, `dead_ends` counts states with no legal
-candidate, and `memo_hits` counts failed states skipped from the cache.
+candidate placements explored, `component_area_prunes` counts area-incompatible
+regions, `component_piece_prunes` counts regions rejected by piece compatibility
+or disjoint subset assignment, `component_assignment_checks` counts cache-miss
+subset-DP evaluations, `dead_ends` counts states with no legal candidate, and
+`memo_hits` counts failed states skipped from the cache. These counters are not
+displayed in the HTML report.
 
 The HTML report uses blue for B1, white for W1/W2/W3, red for R1/R2, yellow
 for Y1/Y2, and black for obstacles. The legend names match the labels printed
@@ -90,8 +95,9 @@ page is wide enough. Each piece boundary is a 2px line, half the 4px board
 frame, and there are no grid lines inside pieces. Row and column numbers surround
 each 8x8 board. Each solution lists only its own most constrained or forced
 placements as core breakthroughs. The overall key breakthroughs are derived
-from those puzzle-specific records; aggregate search counters are shown in the
-report, with no generic fastest-search workflow.
+from puzzle decision traces and highlight constrained large pieces and cells
+narrowed by obstacles, placed pieces, or board edges. No generic fastest-search
+workflow or search-statistics panel is shown.
 The HTML report is split into two consecutive sections: Chinese first, followed
 by English.
 For printing or saving as PDF, the report uses A4 portrait pages with two
