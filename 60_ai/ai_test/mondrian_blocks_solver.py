@@ -16,18 +16,27 @@ Usage:
     python mondrian_blocks_solver.py "path\\to\\puzzles.json" --output "path\\to\\solutions.json"
 
 The default outputs are ``<input-name>_solutions.json`` and
-``<input-name>_solutions.html`` in the input directory.  The HTML file displays
-colored 8x8 boards with row and column numbers around the grid.  Each piece
-family uses numbered labels (for example Y1/Y2), and every piece boundary is
-drawn with a thick line.  There are no grid lines inside individual pieces.
-Each solution contains the original puzzle metadata, a complete 8x8 grid,
-and the one-based placement of every piece. The search precomputes placement
-bitmasks indexed by both cells and pieces, applies minimum-remaining-values
-branching across both constraint types, prunes connected empty regions that
-cannot be assigned exact subsets of remaining piece areas, and memoizes failed
-states. Component compatibility checks account for pieces that cannot fit a
-region, and constrained cells next to obstacles, placed pieces, and board edges
-are examined first.
+``<input-name>_solutions.html`` in the input directory.  The HTML file shows
+colored 8x8 boards with numbered rows and columns.  For every puzzle it also
+lists the placement order of the pieces, the cumulative number of search
+paths attempted before each piece's final position was fixed, and a
+per-piece breakthrough explanation following that same order.
+
+Search strategy (ordered by impact):
+
+1. Propagation-first branching: for every candidate placement the child
+   state is screened with connected-region checks (area subset sums, piece
+   shape fit, disjoint piece-subset assignment, black/white parity of each
+   region) and zero-domain checks for cells and pieces.  Candidates that can
+   never complete are rejected before they become a search path.
+2. Exact surviving-candidate MRV: each branch entity (open cell or unused
+   piece) is ranked by the number of *surviving* candidate placements after
+   propagation, not by the raw count.
+3. Value ordering: candidates are ordered by LCV (prefer the placement that
+   leaves the child with the greatest minimum candidate domain), then by
+   contact score (shared edges with obstacles, placed pieces, and board
+   borders), then by piece area.
+4. Failed states are memoized; unique candidates are propagated immediately.
 
 Piece set:
     B: 4x3 blue; W: 5x2, w: 4x2, n: 3x2 white;
@@ -81,6 +90,12 @@ FULL_BOARD_MASK = (1 << (BOARD_SIZE * BOARD_SIZE)) - 1
 LEFT_EDGE_MASK = sum(1 << (row * BOARD_SIZE) for row in range(BOARD_SIZE))
 RIGHT_EDGE_MASK = sum(
     1 << (row * BOARD_SIZE + BOARD_SIZE - 1) for row in range(BOARD_SIZE)
+)
+EVEN_CELL_MASK = sum(
+    1 << (row * BOARD_SIZE + column)
+    for row in range(BOARD_SIZE)
+    for column in range(BOARD_SIZE)
+    if (row + column) % 2 == 0
 )
 
 ORTHOGONAL_NEIGHBOR_MASKS = []
@@ -143,6 +158,28 @@ def build_placement_indexes() -> tuple[
 
 PLACEMENTS_BY_CELL, PLACEMENTS_BY_PIECE = build_placement_indexes()
 
+PLACEMENT_PERIMETER_MASK: dict[int, int] = {}
+PLACEMENT_BORDER_CONTACT: dict[int, int] = {}
+for _placements in PLACEMENTS_BY_PIECE:
+    for _, _mask, _row, _column, _height, _width in _placements:
+        _perimeter = 0
+        _cells = _mask
+        while _cells:
+            _bit = _cells & -_cells
+            _perimeter |= ORTHOGONAL_NEIGHBOR_MASKS[_bit.bit_length() - 1]
+            _cells ^= _bit
+        PLACEMENT_PERIMETER_MASK[_mask] = _perimeter & ~_mask
+        _border = 0
+        if _row == 0:
+            _border += _width
+        if _row + _height == BOARD_SIZE:
+            _border += _width
+        if _column == 0:
+            _border += _height
+        if _column + _width == BOARD_SIZE:
+            _border += _height
+        PLACEMENT_BORDER_CONTACT[_mask] = _border
+
 
 def build_remaining_area_sums() -> list[set[int]]:
     """Precompute area sums achievable for each set of remaining pieces."""
@@ -174,6 +211,31 @@ PIECE_SUBSETS_BY_AREA: dict[int, tuple[int, ...]] = {
     area: tuple(masks)
     for area, masks in _piece_subsets_by_area.items()
 }
+
+
+def build_piece_diff_options() -> list[frozenset[int]]:
+    """Precompute black/white difference options for each piece subset.
+
+    A rectangle cancels its checkerboard difference unless both sides are
+    odd; only 3x3 and 5x1 pieces contribute +-1, all others contribute 0.
+    """
+    options = []
+    for mask in range(1 << len(PIECES)):
+        values = {0}
+        for piece_index, (_, height, width) in enumerate(PIECES):
+            if (
+                mask & (1 << piece_index)
+                and height % 2 == 1
+                and width % 2 == 1
+            ):
+                values = {
+                    value + delta for value in values for delta in (-1, 1)
+                }
+        options.append(frozenset(values))
+    return options
+
+
+PIECE_DIFF_OPTIONS = build_piece_diff_options()
 
 
 @lru_cache(maxsize=8192)
@@ -235,22 +297,31 @@ def extract_obstacles(puzzle: dict) -> set[tuple[int, int]]:
 def solve_puzzle(
     obstacles: set[tuple[int, int]],
     limit: int,
-) -> tuple[list[list[list[str]]], list[list[dict]], list[list[dict]], dict[str, int]]:
-    """Solve with exact-cover MRV and geometric connected-region pruning."""
+) -> tuple[
+    list[list[list[str]]],
+    list[list[dict]],
+    list[list[dict]],
+    list[int],
+    dict[str, int],
+]:
+    """Solve with propagation-screened MRV branching and LCV value ordering."""
     grids: list[list[list[str]]] = []
-    placements: list[list[dict]] = []
+    solution_placements: list[list[dict]] = []
+    decision_traces: list[list[dict]] = []
+    solution_attempt_totals: list[int] = []
     current_placements: list[tuple[int, int, int, int, int]] = []
     current_decisions: list[dict] = []
-    decision_traces: list[list[dict]] = []
     assignment_checks_before = COMPONENT_ASSIGNMENT_CHECKS
     stats = {
         "visited_states": 0,
         "placement_attempts": 0,
+        "candidates_rejected": 0,
         "component_area_prunes": 0,
         "component_piece_prunes": 0,
-        "component_assignment_checks": 0,
+        "zero_prunes": 0,
         "dead_ends": 0,
         "memo_hits": 0,
+        "component_assignment_checks": 0,
     }
     occupied_mask = sum(
         1 << (row * BOARD_SIZE + column)
@@ -259,9 +330,11 @@ def solve_puzzle(
     obstacle_mask = occupied_mask
     all_pieces_mask = (1 << len(PIECES)) - 1
     failed_states: set[tuple[int, int]] = set()
+    component_cache: dict[tuple[int, int], bool] = {}
+    zero_cache: dict[tuple[int, int], bool] = {}
 
-    def components_fit(occupied: int, used_pieces: int) -> bool:
-        """Check that components can be assigned compatible piece subsets."""
+    def compute_component_feasible(occupied: int, used_pieces: int) -> bool:
+        """Check that every empty component admits an exact piece-subset fit."""
         free = FULL_BOARD_MASK ^ occupied
         achievable_areas = REMAINING_AREA_SUMS[used_pieces]
         remaining_pieces = all_pieces_mask ^ used_pieces
@@ -295,11 +368,15 @@ def solve_puzzle(
             if not eligible_pieces:
                 stats["component_piece_prunes"] += 1
                 return False
+            parity_difference = (
+                2 * (component & EVEN_CELL_MASK).bit_count() - area
+            )
             piece_options = tuple(
                 subset
                 for subset in PIECE_SUBSETS_BY_AREA.get(area, ())
                 if subset & remaining_pieces == subset
                 and subset & eligible_pieces == subset
+                and parity_difference in PIECE_DIFF_OPTIONS[subset]
             )
             if not piece_options:
                 stats["component_piece_prunes"] += 1
@@ -314,18 +391,54 @@ def solve_puzzle(
             return False
         return True
 
-    def has_zero_constraint(occupied: int, used_pieces: int) -> bool:
+    def component_feasible(occupied: int, used_pieces: int) -> bool:
+        key = (occupied, used_pieces)
+        cached = component_cache.get(key)
+        if cached is not None:
+            return cached
+        result = compute_component_feasible(occupied, used_pieces)
+        component_cache[key] = result
+        return result
+
+    def compute_zero_constraint(occupied: int, used_pieces: int) -> bool:
         """Detect an uncovered cell or unused piece with no legal placement."""
-        for cell, cell_placements in enumerate(PLACEMENTS_BY_CELL):
-            if occupied & (1 << cell):
+        free = FULL_BOARD_MASK ^ occupied
+        while free:
+            bit = free & -free
+            cell = bit.bit_length() - 1
+            free ^= bit
+            covered = False
+            for placement in PLACEMENTS_BY_CELL[cell]:
+                if used_pieces & (1 << placement[0]):
+                    continue
+                if placement[1] & occupied:
+                    continue
+                covered = True
+                break
+            if not covered:
+                stats["zero_prunes"] += 1
+                return True
+        for piece_index in range(len(PIECES)):
+            if used_pieces & (1 << piece_index):
                 continue
-            if not any(
-                not used_pieces & (1 << placement[0])
-                and not placement[1] & occupied
-                for placement in cell_placements
-            ):
+            placeable = False
+            for placement in PLACEMENTS_BY_PIECE[piece_index]:
+                if not placement[1] & occupied:
+                    placeable = True
+                    break
+            if not placeable:
+                stats["zero_prunes"] += 1
                 return True
         return False
+
+    def zero_constraint(occupied: int, used_pieces: int) -> bool:
+        key = (occupied, used_pieces)
+        cached = zero_cache.get(key)
+        if cached is not None:
+            return cached
+        result = compute_zero_constraint(occupied, used_pieces)
+        zero_cache[key] = result
+        return result
 
     def cell_environment(cell: int, occupied: int) -> dict[str, int]:
         """Describe nearby blockers and board edges for a constrained cell."""
@@ -345,23 +458,89 @@ def solve_puzzle(
         environment = cell_environment(cell, occupied)
         return (
             environment["blocked_neighbors"],
-            -environment["free_neighbors"],
             environment["obstacle_neighbors"],
             environment["board_edge_sides"],
+            -cell,
         )
+
+    def placement_contact(placement: tuple[int, int, int, int, int, int], occupied: int) -> int:
+        mask = placement[1]
+        return (
+            (PLACEMENT_PERIMETER_MASK[mask] & occupied).bit_count()
+            + PLACEMENT_BORDER_CONTACT[mask]
+        )
+
+    def child_raw_min_options(occupied: int, used_pieces: int) -> int:
+        """Least-constraining-value probe: minimum raw candidate domain."""
+        best = BOARD_SIZE * BOARD_SIZE * 2
+        free = FULL_BOARD_MASK ^ occupied
+        while free:
+            bit = free & -free
+            cell = bit.bit_length() - 1
+            free ^= bit
+            count = 0
+            for placement in PLACEMENTS_BY_CELL[cell]:
+                if used_pieces & (1 << placement[0]):
+                    continue
+                if placement[1] & occupied:
+                    continue
+                count += 1
+                if count >= best:
+                    break
+            if count < best:
+                best = count
+                if best == 0:
+                    return 0
+        for piece_index in range(len(PIECES)):
+            if used_pieces & (1 << piece_index):
+                continue
+            count = 0
+            for placement in PLACEMENTS_BY_PIECE[piece_index]:
+                if not placement[1] & occupied:
+                    count += 1
+                    if count >= best:
+                        break
+            if count < best:
+                best = count
+                if best == 0:
+                    return 0
+        return best
+
+    def order_candidates(
+        options: list[tuple[int, int, int, int, int, int]],
+        occupied: int,
+        used_pieces: int,
+    ) -> list[tuple[int, int, int, int, int, int]]:
+        """LCV first, then wall contact, then piece area."""
+        scored = []
+        for index, placement in enumerate(options):
+            piece_index = placement[0]
+            area = PIECES[piece_index][1] * PIECES[piece_index][2]
+            child_min = child_raw_min_options(
+                occupied | placement[1],
+                used_pieces | (1 << piece_index),
+            )
+            scored.append(
+                (
+                    (-child_min, -placement_contact(placement, occupied), -area, index),
+                    placement,
+                )
+            )
+        scored.sort(key=lambda item: item[0])
+        return [placement for _, placement in scored]
 
     def save_solution() -> None:
         board = [["." for _ in range(BOARD_SIZE)] for _ in range(BOARD_SIZE)]
         for row, column in obstacles:
             board[row][column] = "X"
 
-        solution_placements = []
+        placements = []
         for piece_index, row, column, height, width in current_placements:
             name = PIECES[piece_index][0]
             for dy in range(height):
                 for dx in range(width):
                     board[row + dy][column + dx] = name
-            solution_placements.append(
+            placements.append(
                 {
                     "piece": name,
                     "height": height,
@@ -371,8 +550,11 @@ def solve_puzzle(
                 }
             )
         grids.append(board)
-        placements.append(solution_placements)
-        decision_traces.append([decision.copy() for decision in current_decisions])
+        solution_placements.append(placements)
+        decision_traces.append(
+            [decision.copy() for decision in current_decisions]
+        )
+        solution_attempt_totals.append(stats["placement_attempts"])
 
     def search(occupied: int, used_pieces: int) -> bool:
         stats["visited_states"] += 1
@@ -386,13 +568,33 @@ def solve_puzzle(
         if used_pieces == all_pieces_mask:
             save_solution()
             return True
-        if not components_fit(occupied, used_pieces):
+        if not component_feasible(occupied, used_pieces):
             failed_states.add(state)
             return False
 
+        feasibility_cache: dict[tuple[int, int], bool] = {}
+
+        def child_feasible(placement: tuple[int, int, int, int, int, int]) -> bool:
+            piece_index = placement[0]
+            child_used = used_pieces | (1 << piece_index)
+            child_occupied = occupied | placement[1]
+            key = (child_occupied, child_used)
+            cached = feasibility_cache.get(key)
+            if cached is not None:
+                return cached
+            result = (
+                key not in failed_states
+                and component_feasible(child_occupied, child_used)
+            )
+            if result and child_used != all_pieces_mask:
+                result = not zero_constraint(child_occupied, child_used)
+            feasibility_cache[key] = result
+            return result
+
         best_options = None
-        best_constraint_type = ""
-        best_constraint_index = -1
+        best_type = "cell"
+        best_index = -1
+        best_raw_count = 0
 
         open_cells = [
             cell for cell in range(BOARD_SIZE * BOARD_SIZE)
@@ -403,59 +605,68 @@ def solve_puzzle(
             reverse=True,
         )
         for cell in open_cells:
-            cell_mask = 1 << cell
-
-            options = []
+            raw_options = []
             for placement in PLACEMENTS_BY_CELL[cell]:
-                piece_index, shape_mask = placement[:2]
-                if used_pieces & (1 << piece_index):
+                if used_pieces & (1 << placement[0]):
                     continue
-                if shape_mask & occupied:
+                if placement[1] & occupied:
                     continue
-                options.append(placement)
-                if best_options is not None and len(options) >= len(best_options):
-                    break
-
+                raw_options.append(placement)
+            if not raw_options:
+                stats["dead_ends"] += 1
+                failed_states.add(state)
+                return False
+            options = []
+            for placement in raw_options:
+                if child_feasible(placement):
+                    options.append(placement)
+                else:
+                    stats["candidates_rejected"] += 1
             if not options:
                 stats["dead_ends"] += 1
                 failed_states.add(state)
                 return False
             if best_options is None or len(options) < len(best_options):
                 best_options = options
-                best_constraint_type = "cell"
-                best_constraint_index = cell
-
-            if best_options is not None and len(best_options) == 1:
-                if has_zero_constraint(occupied, used_pieces):
+                best_type = "cell"
+                best_index = cell
+                best_raw_count = len(raw_options)
+            if len(best_options) == 1:
+                if zero_constraint(occupied, used_pieces):
                     stats["dead_ends"] += 1
                     failed_states.add(state)
                     return False
                 break
 
         if best_options is None or len(best_options) > 1:
-            for piece_index, piece_options in enumerate(PLACEMENTS_BY_PIECE):
+            for piece_index, piece_placements in enumerate(PLACEMENTS_BY_PIECE):
                 if used_pieces & (1 << piece_index):
                     continue
+                raw_options = [
+                    placement for placement in piece_placements
+                    if not placement[1] & occupied
+                ]
+                if not raw_options:
+                    stats["dead_ends"] += 1
+                    failed_states.add(state)
+                    return False
                 options = []
-                for placement in piece_options:
-                    if placement[1] & occupied:
-                        continue
-                    options.append(placement)
-                    if (
-                        best_options is not None
-                        and len(options) >= len(best_options)
-                    ):
-                        break
+                for placement in raw_options:
+                    if child_feasible(placement):
+                        options.append(placement)
+                    else:
+                        stats["candidates_rejected"] += 1
                 if not options:
                     stats["dead_ends"] += 1
                     failed_states.add(state)
                     return False
                 if best_options is None or len(options) < len(best_options):
                     best_options = options
-                    best_constraint_type = "piece"
-                    best_constraint_index = piece_index
+                    best_type = "piece"
+                    best_index = piece_index
+                    best_raw_count = len(raw_options)
                 if len(best_options) == 1:
-                    if has_zero_constraint(occupied, used_pieces):
+                    if zero_constraint(occupied, used_pieces):
                         stats["dead_ends"] += 1
                         failed_states.add(state)
                         return False
@@ -466,8 +677,16 @@ def solve_puzzle(
             failed_states.add(state)
             return False
 
+        ordered_options = order_candidates(best_options, occupied, used_pieces)
+        environment = (
+            cell_environment(best_index, occupied)
+            if best_type == "cell"
+            else None
+        )
+        candidate_count = len(ordered_options)
+
         found_solution = False
-        for placement in best_options:
+        for chosen_index, placement in enumerate(ordered_options):
             piece_index, shape_mask, row, column, height, width = placement
             stats["placement_attempts"] += 1
             current_placements.append(
@@ -475,33 +694,19 @@ def solve_puzzle(
             )
             current_decisions.append(
                 {
-                    "constraint_type": best_constraint_type,
-                    "constraint_piece": (
-                        PIECES[best_constraint_index][0]
-                        if best_constraint_type == "piece"
-                        else None
-                    ),
-                    "cell_row": (
-                        best_constraint_index // BOARD_SIZE + 1
-                        if best_constraint_type == "cell"
-                        else None
-                    ),
-                    "cell_column": (
-                        best_constraint_index % BOARD_SIZE + 1
-                        if best_constraint_type == "cell"
-                        else None
-                    ),
-                    "cell_environment": (
-                        cell_environment(best_constraint_index, occupied)
-                        if best_constraint_type == "cell"
-                        else None
-                    ),
-                    "candidate_count": len(best_options),
-                    "piece": PIECES[piece_index][0],
-                    "piece_row": row + 1,
-                    "piece_column": column + 1,
+                    "piece_index": piece_index,
+                    "row": row,
+                    "column": column,
                     "height": height,
                     "width": width,
+                    "constraint_type": best_type,
+                    "pivot_cell": best_index if best_type == "cell" else None,
+                    "pivot_piece": best_index if best_type == "piece" else None,
+                    "candidates": candidate_count,
+                    "raw_candidates": best_raw_count,
+                    "chosen_index": chosen_index,
+                    "attempts_at_push": stats["placement_attempts"],
+                    "cell_environment": environment,
                 }
             )
             if search(occupied | shape_mask, used_pieces | (1 << piece_index)):
@@ -519,7 +724,13 @@ def solve_puzzle(
     stats["component_assignment_checks"] = (
         COMPONENT_ASSIGNMENT_CHECKS - assignment_checks_before
     )
-    return grids, placements, decision_traces, stats
+    return (
+        grids,
+        solution_placements,
+        decision_traces,
+        solution_attempt_totals,
+        stats,
+    )
 
 
 def default_output_path(input_path: Path) -> Path:
@@ -568,6 +779,139 @@ def label_placements(placements: list[dict]) -> list[dict]:
         piece = placement["piece"]
         labeled.append({**placement, "label": PIECE_LABELS[piece]})
     return labeled
+
+
+def build_placement_order(trace: list[dict]) -> list[dict]:
+    """Annotate decision trace entries for reporting in placement order."""
+    entries = []
+    for order, decision in enumerate(trace, start=1):
+        piece_name = PIECES[decision["piece_index"]][0]
+        entry = {
+            "order": order,
+            "piece": piece_name,
+            "label": PIECE_LABELS[piece_name],
+            "row": decision["row"] + 1,
+            "column": decision["column"] + 1,
+            "height": decision["height"],
+            "width": decision["width"],
+            "constraint_type": decision["constraint_type"],
+            "candidates": decision["candidates"],
+            "raw_candidates": decision["raw_candidates"],
+            "chosen_index": decision["chosen_index"],
+            "attempts_at_push": decision["attempts_at_push"],
+            "cell_environment": decision["cell_environment"],
+        }
+        if decision["constraint_type"] == "cell":
+            entry["pivot_cell_row"] = decision["pivot_cell"] // BOARD_SIZE + 1
+            entry["pivot_cell_column"] = decision["pivot_cell"] % BOARD_SIZE + 1
+        else:
+            entry["pivot_piece"] = PIECE_LABELS[
+                PIECES[decision["pivot_piece"]][0]
+            ]
+        entries.append(entry)
+    return entries
+
+
+def describe_cell_environment(
+    environment: dict[str, int] | None,
+    language: str,
+) -> str:
+    """Compact blocker description of a pivot cell for reports."""
+    if not environment:
+        return ""
+    if language == "zh":
+        parts = []
+        if environment.get("blocked_neighbors"):
+            parts.append(f"{environment['blocked_neighbors']}面受阻")
+        if environment.get("obstacle_neighbors"):
+            parts.append("含障碍")
+        if environment.get("board_edge_sides"):
+            parts.append("贴边")
+        return "·".join(parts)
+    parts = []
+    if environment.get("blocked_neighbors"):
+        parts.append(f"{environment['blocked_neighbors']} blocked sides")
+    if environment.get("obstacle_neighbors"):
+        parts.append("touches obstacle")
+    if environment.get("board_edge_sides"):
+        parts.append("on edge")
+    return ", ".join(parts)
+
+
+def breakthrough_lines(entries: list[dict], language: str) -> list[str]:
+    """One-line explanation per placed piece, in placement order."""
+    lines = []
+    for entry in entries:
+        label = entry["label"]
+        size = (
+            f"{entry['height']}×{entry['width']}"
+            if language == "zh"
+            else f"{entry['height']}x{entry['width']}"
+        )
+        row, column = entry["row"], entry["column"]
+        candidates = entry["candidates"]
+        excluded = entry["raw_candidates"] - candidates
+        alternative = entry["chosen_index"] + 1
+        attempts = entry["attempts_at_push"]
+        is_cell = entry["constraint_type"] == "cell"
+        if is_cell:
+            pivot_row = entry["pivot_cell_row"]
+            pivot_column = entry["pivot_cell_column"]
+            note = describe_cell_environment(entry.get("cell_environment"), language)
+            note = f"[{note}]" if note else ""
+        if language == "zh":
+            extra = f"（排除{excluded}）" if excluded else ""
+            if is_cell:
+                if (pivot_row, pivot_column) == (row, column):
+                    where = f"落({row},{column}){note}"
+                else:
+                    where = (
+                        f"锚点({pivot_row},{pivot_column}){note}"
+                        f"→落({row},{column})"
+                    )
+                choice = (
+                    "唯一覆盖"
+                    if candidates == 1
+                    else f"{candidates}选{alternative}"
+                )
+            else:
+                where = f"落({row},{column})"
+                choice = (
+                    "全盘唯一位置"
+                    if candidates == 1
+                    else f"仅剩{candidates}处取第{alternative}"
+                )
+            lines.append(
+                f"{entry['order']}. {label}({size}) {where} {choice}{extra}，"
+                f"累计 {attempts} 条路径。"
+            )
+            continue
+        extra = f" ({excluded} rejected)" if excluded else ""
+        if is_cell:
+            if (pivot_row, pivot_column) == (row, column):
+                where = f"({row},{column}){note}"
+            else:
+                where = (
+                    f"anchor({pivot_row},{pivot_column}){note}"
+                    f" → ({row},{column})"
+                )
+            choice = (
+                "single cover"
+                if candidates == 1
+                else f"pick #{alternative} of {candidates}"
+            )
+        else:
+            where = f"({row},{column})"
+            choice = (
+                "only spot on the board"
+                if candidates == 1
+                else f"#{alternative} of {candidates} spots"
+            )
+        lines.append(
+            f"{entry['order']}. {label}({size}) {where} {choice}{extra}; "
+            f"{attempts} paths so far."
+        )
+    return lines
 
 
 def render_numbered_board(
@@ -651,151 +995,51 @@ def render_obstacle_grid(puzzle: dict) -> list[str]:
     return ["".join(row) for row in grid]
 
 
-def select_core_breakthroughs(decision_trace: list[dict]) -> list[dict]:
-    """Keep the first puzzle-specific forced moves from the successful path."""
-    forced = [
-        decision for decision in decision_trace
-        if decision["candidate_count"] == 1
-    ]
-    if forced:
-        return [decision.copy() for decision in forced[:3]]
-    if not decision_trace:
-        return []
-    minimum = min(decision["candidate_count"] for decision in decision_trace)
-    return [
-        next(
-            decision for decision in decision_trace
-            if decision["candidate_count"] == minimum
-        ).copy()
-    ]
-
-
-def placement_summary(breakthroughs: list[dict], language: str = "en") -> list[str]:
-    """Describe only the puzzle-specific constrained choices in a solution."""
-    summaries = []
-    for decision in breakthroughs:
-        piece_label = PIECE_LABELS[decision["piece"]]
-        environment = decision.get("cell_environment") or {}
-        placement = (
-            f"{piece_label} at row {decision['piece_row']}, column "
-            f"{decision['piece_column']} ({decision['height']}x{decision['width']})"
-        )
-        if language == "zh":
-            placement = (
-                f"{piece_label} 放在第 {decision['piece_row']} 行、第 "
-                f"{decision['piece_column']} 列（{decision['height']}×"
-                f"{decision['width']}）"
-            )
-            if decision["constraint_type"] == "cell":
-                pivot = (
-                    f"第 {decision['cell_row']} 行、第 "
-                    f"{decision['cell_column']} 列"
-                )
-                environment_details = []
-                if environment.get("blocked_neighbors"):
-                    environment_details.append(
-                        f"邻接 {environment['blocked_neighbors']} 个已占格"
-                    )
-                if environment.get("obstacle_neighbors"):
-                    environment_details.append(
-                        f"其中 {environment['obstacle_neighbors']} 个为障碍格"
-                    )
-                if environment.get("board_edge_sides"):
-                    environment_details.append("靠近棋盘边缘")
-                environment_note = (
-                    f"（{'；'.join(environment_details)}）"
-                    if environment_details
-                    else ""
-                )
-                if decision["candidate_count"] == 1:
-                    summaries.append(
-                        f"突破点：{pivot}{environment_note}仅有一种合法覆盖，"
-                        f"强制采用{placement}。"
-                    )
-                else:
-                    summaries.append(
-                        f"突破点：{pivot}{environment_note}只有 "
-                        f"{decision['candidate_count']} 种合法覆盖；"
-                        f"本解选择{placement}。"
-                    )
-            elif decision["candidate_count"] == 1:
-                summaries.append(
-                    f"突破点：{piece_label} 在当前棋盘上仅剩一种可行位置，"
-                    f"即{placement}。"
-                )
-            else:
-                summaries.append(
-                    f"突破点：{piece_label} 仅剩 {decision['candidate_count']} 个可行位置；"
-                    f"本解选择{placement}。"
-                )
-            continue
-
-        if decision["constraint_type"] == "cell":
-            pivot = (
-                f"cell ({decision['cell_row']}, {decision['cell_column']})"
-            )
-            environment_details = []
-            if environment.get("blocked_neighbors"):
-                environment_details.append(
-                    f"{environment['blocked_neighbors']} occupied neighbors"
-                )
-            if environment.get("obstacle_neighbors"):
-                environment_details.append(
-                    f"{environment['obstacle_neighbors']} obstacles"
-                )
-            if environment.get("board_edge_sides"):
-                environment_details.append("on the board edge")
-            environment_note = (
-                f" ({', '.join(environment_details)})"
-                if environment_details
-                else ""
-            )
-            if decision["candidate_count"] == 1:
-                summaries.append(
-                    f"Breakthrough: {pivot}{environment_note} had only one "
-                    f"legal cover: {placement}."
-                )
-            else:
-                summaries.append(
-                    f"Breakthrough: {pivot}{environment_note} had "
-                    f"{decision['candidate_count']} legal "
-                    f"covers; this solution uses {placement}."
-                )
-        elif decision["candidate_count"] == 1:
-            summaries.append(
-                f"Breakthrough: {piece_label} had only one legal placement "
-                f"remaining: {placement}."
-            )
-        else:
-            summaries.append(
-                f"Breakthrough: {piece_label} had {decision['candidate_count']} "
-                f"legal placements; this solution uses {placement}."
-            )
-    return summaries
-
-
-def overall_summary(document: dict, language: str = "en") -> dict:
-    """Derive search priorities from the successful puzzle decision traces."""
+def overall_summary(document: dict, language: str) -> dict:
+    """Derive data-backed strategy notes from the solved decision traces."""
     puzzles = document["puzzles"]
-    solved = sum(puzzle["status"] == "solved" for puzzle in puzzles)
+    solved_puzzles = [puzzle for puzzle in puzzles if puzzle["status"] == "solved"]
+    solved = len(solved_puzzles)
     unsolved = document["puzzle_count"] - solved
+
     decisions = [
-        decision
-        for puzzle in puzzles
-        for solution in puzzle.get("solutions", [])
-        for decision in solution.get("decision_trace", [])
+        entry
+        for puzzle in solved_puzzles
+        for entry in puzzle["solutions"][0]["placement_order"]
+    ]
+    total_decisions = len(decisions)
+    forced = sum(1 for entry in decisions if entry["candidates"] == 1)
+    cell_decisions = [
+        entry for entry in decisions if entry["constraint_type"] == "cell"
     ]
     piece_pivots = Counter(
-        PIECE_LABELS[decision["constraint_piece"]]
-        for decision in decisions
-        if decision["constraint_type"] == "piece"
+        entry["label"]
+        for entry in decisions
+        if entry["constraint_type"] == "piece"
     )
-    forced_cells = [
-        decision
-        for decision in decisions
-        if decision["constraint_type"] == "cell"
-        and decision["candidate_count"] == 1
-    ]
+    blocked_histogram = Counter(
+        entry["cell_environment"]["blocked_neighbors"]
+        for entry in cell_decisions
+        if entry.get("cell_environment")
+    )
+    obstacle_adjacent = sum(
+        1
+        for entry in cell_decisions
+        if (entry.get("cell_environment") or {}).get("obstacle_neighbors")
+    )
+    edge_adjacent = sum(
+        1
+        for entry in cell_decisions
+        if (entry.get("cell_environment") or {}).get("board_edge_sides")
+    )
+    total_attempts = sum(
+        puzzle["search_stats"]["placement_attempts"] for puzzle in puzzles
+    )
+    total_rejected = sum(
+        puzzle["search_stats"].get("candidates_rejected", 0) for puzzle in puzzles
+    )
+    average_attempts = total_attempts / solved if solved else 0.0
+
     piece_shapes = {
         PIECE_LABELS[name]: (height, width)
         for name, height, width in PIECES
@@ -805,80 +1049,126 @@ def overall_summary(document: dict, language: str = "en") -> dict:
         for label, _ in piece_pivots.most_common(3)
     ]
 
-    if language == "zh":
-        if priority_pieces:
-            piece_breakthrough = (
-                "优先动态检查候选摆法较少、占地较大的积木；本批轨迹中最常成为"
-                "积木级约束的是 "
-                + "、".join(priority_pieces)
-                + "，不应按固定大小顺序放置。"
-            )
-        else:
-            piece_breakthrough = (
-                "每一步同时比较积木与空格的合法候选数，优先处理候选数最少的约束，"
-                "不要使用固定积木顺序。"
-            )
-        cell_breakthrough = (
-            "空格级突破优先关注邻接障碍格、已放积木或棋盘边界的受限位置；"
-            "当相邻可用格很少时，优先检查其是否只剩唯一覆盖。"
-        )
-        if forced_cells:
-            cell_breakthrough += (
-                "本批题目的强制格也反复出现在障碍、已放积木和棋盘边界"
-                "形成的狭窄环境中。"
-            )
-        breakthroughs = [
-            piece_breakthrough,
-            cell_breakthrough,
-            "分离区域不能只核对面积；还要检查剩余积木是否能放入相应区域，"
-            "并确保不同区域分配到互不重复的积木子集。",
-            "优先传播唯一候选；没有唯一候选时，再在所有空格和未用积木中选择"
-            "合法位置数最少的一项进行分支。",
-        ]
-    else:
-        if priority_pieces:
-            piece_breakthrough = (
-                "Dynamically check pieces with few legal placements, especially "
-                "large-footprint pieces. The most frequent piece-side MRV pivots "
-                "in these traces were "
-                + ", ".join(priority_pieces)
-                + "; do not place pieces in a fixed size order."
-            )
-        else:
-            piece_breakthrough = (
-                "Compare legal-placement counts for both pieces and empty cells, "
-                "then prioritize the tightest constraint instead of using a fixed order."
-            )
-        cell_breakthrough = (
-            "Prioritize constrained cells next to obstacles, placed pieces, or "
-            "the board edge; cells with very few free neighbors are especially "
-            "likely to have a forced cover."
-        )
-        if forced_cells:
-            cell_breakthrough += (
-                " The forced cells in these puzzles repeatedly occur in tight "
-                "spaces formed by obstacles, placed pieces, and board boundaries."
-            )
-        breakthroughs = [
-            piece_breakthrough,
-            cell_breakthrough,
-            "Do not check cavity area alone: require each remaining piece assigned "
-            "to a region to have a legal fit there, and keep the piece subsets "
-            "assigned to separate regions disjoint.",
-            "Propagate a unique candidate immediately; otherwise branch on the "
-            "piece or uncovered cell with the fewest legal placements.",
-        ]
+    cell_share = (
+        len(cell_decisions) / total_decisions * 100 if total_decisions else 0.0
+    )
+    piece_share = 100 - cell_share if total_decisions else 0.0
+    forced_share = forced / total_decisions * 100 if total_decisions else 0.0
+    crowded_share = (
+        sum(count for blocked, count in blocked_histogram.items() if blocked >= 2)
+        / len(cell_decisions) * 100
+        if cell_decisions
+        else 0.0
+    )
+    obstacle_share = (
+        obstacle_adjacent / len(cell_decisions) * 100 if cell_decisions else 0.0
+    )
+    edge_share = (
+        edge_adjacent / len(cell_decisions) * 100 if cell_decisions else 0.0
+    )
 
     if language == "zh":
+        if priority_pieces:
+            piece_breakthrough = (
+                f"约束类型：{cell_share:.0f}% 的放置决策由空格级约束触发——"
+                "优先找“只剩少数几种覆盖”的格子，而不是按固定顺序放积木；"
+                f"积木级约束只占 {piece_share:.0f}%，最常见的是 "
+                + "、".join(priority_pieces)
+                + "（大块积木在棋盘还空时就可能只剩少量可放位置，需动态检查）。"
+            )
+        else:
+            piece_breakthrough = (
+                "约束类型：每一步同时比较空格与积木的存活候选数，"
+                "选最紧的约束先处理，不要使用固定积木顺序。"
+            )
+        crowded_breakthrough = (
+            f"受限格子：{crowded_share:.0f}% 的锚点格至少邻接 2 个被占方向"
+            f"（障碍格、已放积木或棋盘边界），{obstacle_share:.0f}% 直接邻接"
+            f"障碍格，{edge_share:.0f}% 贴着棋盘边。内角与窄缝是最可靠的"
+            "突破点，应优先扫描这类格子。"
+        )
+        forced_breakthrough = (
+            f"强制传播与预筛：{forced_share:.0f}% 的放置是节点上的唯一存活候选，"
+            "必须立即落子；每个候选摆法在计入搜索路径前，先做“连通区域面积子集 + "
+            "积木形状可容纳 + 黑白格奇偶差”三重判定，注定失败的候选直接剪掉"
+            f"（本批共提前否决 {total_rejected} 个候选，不计入搜索路径）。"
+        )
+        ordering_breakthrough = (
+            "分支与排序：每一步选存活候选数最少的空格或积木（MRV）；候选摆法先按 "
+            "LCV（让后续棋盘保有最多合法摆法）排序，再按与障碍、已放积木、"
+            "棋盘边界的接触度排序，贴墙的摆法优先。"
+        )
+        status = (
+            f"共 {document['puzzle_count']} 道题，已解出 {solved} 道；"
+            f"平均每道题 {average_attempts:.1f} 条搜索路径"
+            f"（共 {total_attempts} 条；8 个积木各放一次的理论下限是 8 条）。"
+            f"{unsolved} 道题未找到解法。"
+        )
         return {
             "title": "整体求解思路",
-            "key_breakthroughs": breakthroughs,
-            "status": f"共 {document['puzzle_count']} 题，已找到 {solved} 题的解法；{unsolved} 题未找到解法。",
+            "key_breakthroughs": [
+                piece_breakthrough,
+                crowded_breakthrough,
+                forced_breakthrough,
+                ordering_breakthrough,
+            ],
+            "status": status,
         }
+
+    if priority_pieces:
+        piece_breakthrough = (
+            f"Constraint type: {cell_share:.0f}% of placement decisions are "
+            "triggered by cell-level constraints — look for cells that only "
+            "few covers can fill instead of placing pieces in a fixed order; "
+            f"piece-level constraints account for only {piece_share:.0f}%, "
+            "most often "
+            + ", ".join(priority_pieces)
+            + " (large pieces may have only a few legal spots while the board "
+            "is still open, so check them dynamically)."
+        )
+    else:
+        piece_breakthrough = (
+            "Constraint type: compare surviving candidate counts of both cells "
+            "and pieces at every step, handle the tightest constraint first, "
+            "and never use a fixed piece order."
+        )
+    crowded_breakthrough = (
+        f"Constrained cells: {crowded_share:.0f}% of pivot cells have at least "
+        f"2 blocked sides (obstacles, placed pieces, or the board edge), "
+        f"{obstacle_share:.0f}% touch an obstacle directly, and {edge_share:.0f}% "
+        "sit on the board edge. Inside corners and narrow gaps are the most "
+        "reliable breakthroughs and should be scanned first."
+    )
+    forced_breakthrough = (
+        f"Forced propagation and pre-screening: {forced_share:.0f}% of "
+        "placements are unique surviving candidates and can be committed "
+        "immediately; before any candidate becomes a search path it must pass "
+        "connected-region area subset sums, piece shape fit, disjoint "
+        "subset assignment, and a black/white parity check — doomed "
+        f"candidates are rejected outright ({total_rejected} rejected in this "
+        "batch, none counted as search paths)."
+    )
+    ordering_breakthrough = (
+        "Branching and ordering: branch on the open cell or unused piece with "
+        "the fewest surviving candidates (MRV); order candidates by LCV "
+        "(keep the board as flexible as possible), then by contact with "
+        "obstacles, placed pieces, and board borders."
+    )
+    status = (
+        f"{solved} of {document['puzzle_count']} puzzles solved; "
+        f"{average_attempts:.1f} search paths per puzzle on average "
+        f"({total_attempts} in total; the theoretical floor is 8, one per "
+        f"piece). {unsolved} puzzle(s) had no solution found."
+    )
     return {
         "title": "Overall Solving Strategy",
-        "key_breakthroughs": breakthroughs,
-        "status": f"{solved} of {document['puzzle_count']} puzzles solved; {unsolved} had no solution found.",
+        "key_breakthroughs": [
+            piece_breakthrough,
+            crowded_breakthrough,
+            forced_breakthrough,
+            ordering_breakthrough,
+        ],
+        "status": status,
     }
 
 
@@ -929,6 +1219,8 @@ def render_language_section(document: dict, language: str) -> str:
         else:
             title = f"题目 {puzzle_index}" if is_chinese else f"Puzzle {puzzle_index}"
         status = puzzle["status"]
+        search_stats = puzzle.get("search_stats") or {}
+        attempts = search_stats.get("placement_attempts", 0)
         if is_chinese:
             status_text = {
                 "solved": f"{puzzle['solution_count']} 个解法",
@@ -939,6 +1231,7 @@ def render_language_section(document: dict, language: str) -> str:
             solution_heading = "解法"
             board_heading = "棋盘"
             summary_heading = "核心突破点"
+            attempts_note = f"搜索路径 {attempts} 条"
         else:
             status_text = {
                 "solved": f"{puzzle['solution_count']} solution(s)",
@@ -949,6 +1242,7 @@ def render_language_section(document: dict, language: str) -> str:
             solution_heading = "Solution"
             board_heading = "Board"
             summary_heading = "Core breakthroughs"
+            attempts_note = f"{attempts} search path(s)"
 
         boards = []
         solutions = puzzle["solutions"]
@@ -956,18 +1250,15 @@ def render_language_section(document: dict, language: str) -> str:
             for solution_index, solution in enumerate(solutions, start=1):
                 if len(solutions) > 1:
                     board_title = (
-                        f"解法 {solution_index}"
+                        f"解法 {solution_index} · {attempts_note}"
                         if is_chinese
-                        else f"Solution {solution_index}"
+                        else f"Solution {solution_index} · {attempts_note}"
                     )
                 else:
-                    board_title = solution_heading
+                    board_title = f"{solution_heading} · {attempts_note}"
                 summary_points = solution.get(
                     "core_summary_zh" if is_chinese else "core_summary",
-                    placement_summary(
-                        solution.get("core_breakthroughs", []),
-                        language,
-                    ),
+                    [],
                 )
                 boards.append(
                     f'<section class="solution">'
@@ -1058,12 +1349,12 @@ def render_html(document: dict) -> str:
         ".language-divider{border:0;border-top:3px solid #bbc2cb;margin:36px 0}"
         ".puzzle-card header{display:flex;align-items:center;justify-content:space-between;"
         "gap:12px;margin-bottom:12px}.puzzle-card h2{margin:0}"
-        ".solution h3{margin:0 0 8px;font-size:16px}"
-        ".solution{max-width:520px}"
-        ".core-summary{max-width:504px;margin-top:10px;padding:10px 12px;"
-        "background:#f5f7fa;border-left:3px solid #6d7785;font-size:13px}"
-        ".core-summary ul{margin:6px 0 0;padding-left:20px}"
-        ".core-summary li{margin:3px 0}"
+        ".solution h3{margin:0 0 6px;font-size:15px}"
+        ".solution{max-width:760px}"
+        ".core-summary{max-width:760px;margin-top:8px;padding:8px 10px;"
+        "background:#f5f7fa;border-left:3px solid #6d7785;font-size:12.5px}"
+        ".core-summary ul{margin:4px 0 0;padding-left:18px}"
+        ".core-summary li{margin:2px 0}"
         ".overall-summary{background:white;border-radius:10px;padding:16px;"
         "margin-bottom:18px;box-shadow:0 2px 8px rgba(0,0,0,.08)}"
         ".overall-summary h2,.overall-summary h3{margin-top:0}"
@@ -1071,53 +1362,63 @@ def render_html(document: dict) -> str:
         ".status{border-radius:999px;padding:5px 9px;font-size:13px;"
         "background:#dfe5ec}.status.solved{background:#d7ead8}"
         ".status.unsolved,.status.area_mismatch,.status.invalid{background:#f1d3d3}"
-        ".numbered-board{display:grid;grid-template-columns:28px repeat(8,56px) 28px;"
-        "grid-template-rows:28px repeat(8,56px) 28px;"
-        "border:4px solid #202020;border-radius:3px;background:#f4f4f4;"
+        ".numbered-board{display:grid;grid-template-columns:22px repeat(8,44px) 22px;"
+        "grid-template-rows:22px repeat(8,44px) 22px;"
+        "border:3px solid #202020;border-radius:3px;background:#f4f4f4;"
         "overflow:hidden;width:max-content}"
         ".cell{box-sizing:border-box;border:0;display:flex;align-items:center;"
-        "justify-content:center;font-weight:700;font-size:18px;color:#222}"
+        "justify-content:center;font-weight:700;font-size:15px;color:#222}"
         ".cell.piece-top{border-top:2px solid #202020}"
         ".cell.piece-bottom{border-bottom:2px solid #202020}"
         ".cell.piece-left{border-left:2px solid #202020}"
         ".cell.piece-right{border-right:2px solid #202020}"
         ".cell.obstacle{border:0}"
         ".axis{display:flex;align-items:center;justify-content:center;"
-        "font-size:14px;font-weight:700;color:#333;background:#f4f4f4}"
+        "font-size:11px;font-weight:700;color:#333;background:#f4f4f4}"
         "@media(min-width:1180px){.puzzle-grid{grid-template-columns:"
         "repeat(2,minmax(520px,1fr))}}"
         "@media(max-width:700px){.page{padding:12px}"
-        ".numbered-board{grid-template-columns:22px repeat(8,42px) 22px;"
-        "grid-template-rows:22px repeat(8,42px) 22px}"
-        ".cell{font-size:14px}.axis{font-size:12px}}"
+        ".numbered-board{grid-template-columns:18px repeat(8,36px) 18px;"
+        "grid-template-rows:18px repeat(8,36px) 18px}"
+        ".cell{font-size:13px}.axis{font-size:10px}}"
         "@page{size:A4 portrait;margin:8mm}"
         "@media print{"
         "*,*::before,*::after{-webkit-print-color-adjust:exact!important;"
         "print-color-adjust:exact!important;color-adjust:exact!important}"
         "html,body{background:#fff!important}"
         ".page{max-width:none;padding:0}"
-        ".puzzle-grid{display:block;column-count:2;column-gap:6px;"
-        "column-fill:auto}"
+        ".puzzle-grid{display:grid;grid-template-columns:repeat(2,1fr);"
+        "gap:3px 5px}"
         ".solutions{display:block}"
-        ".puzzle-card{display:inline-block;vertical-align:top;width:100%;"
-        "box-sizing:border-box;padding:5px;margin:0 0 4px;"
+        ".puzzle-card{box-sizing:border-box;padding:4px;margin:0;"
         "break-inside:avoid;break-inside:avoid-page;page-break-inside:avoid;"
-        "box-shadow:none;border:1px solid #bbb}"
+        "box-shadow:none;border:1px solid #bbb;min-height:96mm}"
         ".solution,.numbered-board{max-width:none;break-inside:avoid;"
         "page-break-inside:avoid}"
-        ".puzzle-card header{margin-bottom:3px;gap:4px}"
-        ".puzzle-card h2{font-size:11px}"
-        ".status{font-size:8px;padding:2px 5px}"
-        ".solution h3{font-size:9px;margin:0 0 2px}"
-        ".core-summary{max-width:none;margin-top:3px;padding:3px 5px;"
-        "font-size:8px;line-height:1.1}"
-        ".core-summary ul{margin:2px 0 0;padding-left:12px}"
-        ".core-summary li{margin:1px 0}"
-        ".numbered-board{grid-template-columns:16px repeat(8,30px) 16px;"
-        "grid-template-rows:16px repeat(8,30px) 16px}"
-        ".cell{font-size:9px}.axis{font-size:8px}"
+        ".puzzle-card header{margin-bottom:1px;gap:4px}"
+        ".puzzle-card h2{font-size:10px}"
+        ".status{font-size:7px;padding:1px 4px}"
+        ".solution h3{font-size:8px;margin:0 0 1px}"
+        ".core-summary{max-width:none;margin-top:2px;padding:2px 4px;"
+        "font-size:8px;line-height:1.3}"
+        ".core-summary strong{font-size:8.2px}"
+        ".core-summary ul{margin:1px 0 0;padding-left:9px}"
+        ".core-summary li{margin:0}"
+        ".numbered-board{grid-template-columns:13px repeat(8,23px) 13px;"
+        "grid-template-rows:13px repeat(8,23px) 13px;border-width:2px}"
+        ".cell{font-size:8px}.axis{font-size:6.5px}"
         ".overall-summary{break-inside:avoid;page-break-inside:avoid;"
-        "box-shadow:none;border:1px solid #bbb}"
+        "box-shadow:none;border:1px solid #bbb;padding:6px 8px;"
+        "font-size:8.5px}"
+        ".overall-summary h2{font-size:12px;margin:0 0 2px}"
+        ".overall-summary h3{font-size:9px;margin:2px 0}"
+        ".overall-summary ul{margin:2px 0 0;padding-left:12px}"
+        ".overall-summary li{margin:1px 0}"
+        ".overall-status{margin:2px 0;font-size:9px}"
+        "h1{font-size:16px;margin:0 0 2px}"
+        ".subtitle{font-size:9px;margin:0 0 4px}"
+        ".legend{font-size:8px;gap:8px;padding:3px 5px;margin-bottom:4px}"
+        ".swatch{width:9px;height:9px}"
         ".language-divider{break-before:page;page-break-before:always;"
         "border:0;margin:0}"
         "}\n"
@@ -1141,11 +1442,13 @@ def solve_all(puzzles: list[dict], limit: int) -> dict:
     total_stats = {
         "visited_states": 0,
         "placement_attempts": 0,
+        "candidates_rejected": 0,
         "component_area_prunes": 0,
         "component_piece_prunes": 0,
-        "component_assignment_checks": 0,
+        "zero_prunes": 0,
         "dead_ends": 0,
         "memo_hits": 0,
+        "component_assignment_checks": 0,
     }
     for puzzle_index, puzzle in enumerate(puzzles, start=1):
         try:
@@ -1160,6 +1463,7 @@ def solve_all(puzzles: list[dict], limit: int) -> dict:
                     "solution_count": 0,
                     "solutions": [],
                     "obstacle_grid": ["........"] * BOARD_SIZE,
+                    "search_stats": {},
                 }
             )
             continue
@@ -1179,24 +1483,33 @@ def solve_all(puzzles: list[dict], limit: int) -> dict:
                     "solution_count": 0,
                     "solutions": [],
                     "obstacle_grid": ["".join("X" if (row, column) in obstacles else "." for column in range(BOARD_SIZE)) for row in range(BOARD_SIZE)],
+                    "search_stats": {},
                 }
             )
             continue
 
-        grids, placements, traces, search_stats = solve_puzzle(obstacles, limit)
+        (
+            grids,
+            puzzle_placements,
+            traces,
+            attempt_totals,
+            search_stats,
+        ) = solve_puzzle(obstacles, limit)
         for key in total_stats:
             total_stats[key] += search_stats[key]
         solutions = []
-        for grid, solution_placements, trace in zip(grids, placements, traces):
-            breakthroughs = select_core_breakthroughs(trace)
+        for grid, solution_placements, trace, attempt_total in zip(
+            grids, puzzle_placements, traces, attempt_totals
+        ):
+            placement_order = build_placement_order(trace)
             solutions.append(
                 {
                     "grid": format_grid(grid),
                     "placements": label_placements(solution_placements),
-                    "decision_trace": trace,
-                    "core_breakthroughs": breakthroughs,
-                    "core_summary": placement_summary(breakthroughs, "en"),
-                    "core_summary_zh": placement_summary(breakthroughs, "zh"),
+                    "attempts_total": attempt_total,
+                    "placement_order": placement_order,
+                    "core_summary": breakthrough_lines(placement_order, "en"),
+                    "core_summary_zh": breakthrough_lines(placement_order, "zh"),
                 }
             )
         results.append(
@@ -1210,10 +1523,7 @@ def solve_all(puzzles: list[dict], limit: int) -> dict:
                 "obstacle_grid": ["".join("X" if (row, column) in obstacles else "." for column in range(BOARD_SIZE)) for row in range(BOARD_SIZE)],
             }
         )
-    summary = overall_summary(
-        {"puzzle_count": len(puzzles), "puzzles": results}
-    )
-    return {
+    document = {
         "board_size": 8,
         "pieces": [
             {"piece": name, "height": height, "width": width}
@@ -1221,13 +1531,13 @@ def solve_all(puzzles: list[dict], limit: int) -> dict:
         ],
         "puzzle_count": len(puzzles),
         "search_stats": total_stats,
-        "overall_summary": {
-            "title": summary["title"],
-            "key_breakthroughs": summary["key_breakthroughs"],
-            "status": summary["status"],
-        },
         "puzzles": results,
     }
+    document["overall_summary"] = {
+        language: overall_summary(document, language)
+        for language in ("zh", "en")
+    }
+    return document
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1325,8 +1635,12 @@ def main() -> int:
         puzzle["status"] == "solved"
         for puzzle in document["puzzles"]
     )
+    total_attempts = document["search_stats"]["placement_attempts"]
+    average_attempts = total_attempts / len(document["puzzles"]) if document["puzzles"] else 0.0
     print(
-        f"Solved {solved}/{document['puzzle_count']} puzzles. "
+        f"Solved {solved}/{document['puzzle_count']} puzzles; "
+        f"{total_attempts} search paths in total "
+        f"({average_attempts:.1f} per puzzle). "
         f"JSON written to {output_path}; HTML written to {html_output_path}"
     )
     return 0
