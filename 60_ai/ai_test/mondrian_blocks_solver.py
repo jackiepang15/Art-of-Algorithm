@@ -816,30 +816,33 @@ def describe_cell_environment(
     environment: dict[str, int] | None,
     language: str,
 ) -> str:
-    """Compact blocker description of a pivot cell for reports."""
+    """Blocker description of a pivot cell for reports."""
     if not environment:
         return ""
     if language == "zh":
         parts = []
         if environment.get("blocked_neighbors"):
-            parts.append(f"{environment['blocked_neighbors']}面受阻")
+            parts.append(f"邻接 {environment['blocked_neighbors']} 个已占方向")
         if environment.get("obstacle_neighbors"):
-            parts.append("含障碍")
+            parts.append(f"含 {environment['obstacle_neighbors']} 个障碍格")
         if environment.get("board_edge_sides"):
-            parts.append("贴边")
-        return "·".join(parts)
+            parts.append(f"{environment['board_edge_sides']} 侧贴边")
+        return "，".join(parts)
     parts = []
     if environment.get("blocked_neighbors"):
-        parts.append(f"{environment['blocked_neighbors']} blocked sides")
-    if environment.get("obstacle_neighbors"):
-        parts.append("touches obstacle")
+        if environment.get("obstacle_neighbors"):
+            parts.append(
+                f"{environment['blocked_neighbors']} blocked sides incl. obstacles"
+            )
+        else:
+            parts.append(f"{environment['blocked_neighbors']} blocked sides")
     if environment.get("board_edge_sides"):
-        parts.append("on edge")
+        parts.append(f"{environment['board_edge_sides']} edge side(s)")
     return ", ".join(parts)
 
 
 def breakthrough_lines(entries: list[dict], language: str) -> list[str]:
-    """One-line explanation per placed piece, in placement order."""
+    """Walk through the placed pieces once, in placement order."""
     lines = []
     for entry in entries:
         label = entry["label"]
@@ -857,58 +860,73 @@ def breakthrough_lines(entries: list[dict], language: str) -> list[str]:
         if is_cell:
             pivot_row = entry["pivot_cell_row"]
             pivot_column = entry["pivot_cell_column"]
-            note = describe_cell_environment(entry.get("cell_environment"), language)
-            note = f"[{note}]" if note else ""
+            env = describe_cell_environment(entry.get("cell_environment"), language)
+            env_text = f"（{env}）" if env and language == "zh" else f" ({env})" if env else ""
+            same = (pivot_row, pivot_column) == (row, column)
         if language == "zh":
-            extra = f"（排除{excluded}）" if excluded else ""
             if is_cell:
-                if (pivot_row, pivot_column) == (row, column):
-                    where = f"落({row},{column}){note}"
+                if same:
+                    anchor = f"锚点即落点({row},{column}){env_text}"
                 else:
-                    where = (
-                        f"锚点({pivot_row},{pivot_column}){note}"
-                        f"→落({row},{column})"
+                    anchor = (
+                        f"锚点格({pivot_row},{pivot_column}){env_text}，"
+                        f"落({row},{column})"
                     )
-                choice = (
-                    "唯一覆盖"
-                    if candidates == 1
-                    else f"{candidates}选{alternative}"
+                if candidates == 1:
+                    extra = (
+                        f"（其余 {excluded} 个候选被判定排除）" if excluded else ""
+                    )
+                    choice = f"只剩唯一合法覆盖{extra}"
+                else:
+                    extra = f"（排除 {excluded} 个候选）" if excluded else ""
+                    choice = f"{candidates} 种可行覆盖取第 {alternative} 种{extra}"
+                lines.append(
+                    f"第 {entry['order']} 步 · {label}（{size}）：{anchor}；"
+                    f"{choice}；累计 {attempts} 条路径。"
                 )
+                continue
+            extra = f"（排除 {excluded} 个）" if excluded else ""
+            if candidates == 1:
+                choice = f"全盘只剩唯一可放位置{extra}，落({row},{column})"
             else:
-                where = f"落({row},{column})"
                 choice = (
-                    "全盘唯一位置"
-                    if candidates == 1
-                    else f"仅剩{candidates}处取第{alternative}"
+                    f"全盘仅剩 {candidates} 个可放位置{extra}，"
+                    f"取第 {alternative} 个落({row},{column})"
                 )
             lines.append(
-                f"{entry['order']}. {label}({size}) {where} {choice}{extra}，"
+                f"第 {entry['order']} 步 · {label}（{size}）：{choice}；"
                 f"累计 {attempts} 条路径。"
             )
             continue
-        extra = f" ({excluded} rejected)" if excluded else ""
         if is_cell:
-            if (pivot_row, pivot_column) == (row, column):
-                where = f"({row},{column}){note}"
+            if same:
+                anchor = f"anchor ({row},{column}){env_text}"
             else:
-                where = (
-                    f"anchor({pivot_row},{pivot_column}){note}"
-                    f" → ({row},{column})"
+                anchor = (
+                    f"anchor ({pivot_row},{pivot_column}){env_text}, "
+                    f"placed ({row},{column})"
                 )
-            choice = (
-                "single cover"
-                if candidates == 1
-                else f"pick #{alternative} of {candidates}"
+            if candidates == 1:
+                extra = f" ({excluded} rejected)" if excluded else ""
+                choice = f"only legal cover{extra}"
+            else:
+                extra = f" ({excluded} rejected)" if excluded else ""
+                choice = f"cover #{alternative} of {candidates}{extra}"
+            lines.append(
+                f"Step {entry['order']} · {label} ({size}): {anchor}; "
+                f"{choice}; {attempts} paths so far."
             )
+            continue
+        extra = f" ({excluded} rejected)" if excluded else ""
+        if candidates == 1:
+            choice = f"only spot left on the board{extra}, placed ({row},{column})"
         else:
-            where = f"({row},{column})"
             choice = (
-                "only spot on the board"
-                if candidates == 1
-                else f"#{alternative} of {candidates} spots"
+                f"{candidates} spots left{extra}, "
+                f"take #{alternative} at ({row},{column})"
             )
         lines.append(
-            f"{entry['order']}. {label}({size}) {where} {choice}{extra}; "
+            f"Step {entry['order']} · {label} ({size}): {choice}; "
             f"{attempts} paths so far."
         )
     return lines
@@ -1388,25 +1406,25 @@ def render_html(document: dict) -> str:
         "html,body{background:#fff!important}"
         ".page{max-width:none;padding:0}"
         ".puzzle-grid{display:grid;grid-template-columns:repeat(2,1fr);"
-        "gap:3px 5px}"
+        "gap:2px 5px}"
         ".solutions{display:block}"
-        ".puzzle-card{box-sizing:border-box;padding:4px;margin:0;"
+        ".puzzle-card{box-sizing:border-box;padding:5px;margin:0;"
         "break-inside:avoid;break-inside:avoid-page;page-break-inside:avoid;"
-        "box-shadow:none;border:1px solid #bbb;min-height:96mm}"
+        "box-shadow:none;border:1px solid #bbb;min-height:138mm}"
         ".solution,.numbered-board{max-width:none;break-inside:avoid;"
         "page-break-inside:avoid}"
-        ".puzzle-card header{margin-bottom:1px;gap:4px}"
-        ".puzzle-card h2{font-size:10px}"
-        ".status{font-size:7px;padding:1px 4px}"
-        ".solution h3{font-size:8px;margin:0 0 1px}"
-        ".core-summary{max-width:none;margin-top:2px;padding:2px 4px;"
-        "font-size:8px;line-height:1.3}"
-        ".core-summary strong{font-size:8.2px}"
-        ".core-summary ul{margin:1px 0 0;padding-left:9px}"
+        ".puzzle-card header{margin-bottom:2px;gap:4px}"
+        ".puzzle-card h2{font-size:11.5px}"
+        ".status{font-size:7.5px;padding:1px 4px}"
+        ".solution h3{font-size:10px;margin:0 0 2px}"
+        ".core-summary{max-width:none;margin-top:2px;padding:3px 5px;"
+        "font-size:9.3px;line-height:1.3}"
+        ".core-summary strong{font-size:9.5px}"
+        ".core-summary ul{margin:2px 0 0;padding-left:11px}"
         ".core-summary li{margin:0}"
-        ".numbered-board{grid-template-columns:13px repeat(8,23px) 13px;"
-        "grid-template-rows:13px repeat(8,23px) 13px;border-width:2px}"
-        ".cell{font-size:8px}.axis{font-size:6.5px}"
+        ".numbered-board{grid-template-columns:15px repeat(8,28px) 15px;"
+        "grid-template-rows:15px repeat(8,28px) 15px;border-width:2px}"
+        ".cell{font-size:9px}.axis{font-size:7.5px}"
         ".overall-summary{break-inside:avoid;page-break-inside:avoid;"
         "box-shadow:none;border:1px solid #bbb;padding:6px 8px;"
         "font-size:8.5px}"
