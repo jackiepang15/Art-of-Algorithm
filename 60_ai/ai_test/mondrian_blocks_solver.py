@@ -32,10 +32,12 @@ Search strategy (ordered by impact):
 2. Exact surviving-candidate MRV: each branch entity (open cell or unused
    piece) is ranked by the number of *surviving* candidate placements after
    propagation, not by the raw count.
-3. Value ordering: candidates are ordered by LCV (prefer the placement that
-   leaves the child with the greatest minimum candidate domain), then by
-   contact score (shared edges with obstacles, placed pieces, and board
-   borders), then by piece area.
+3. Lookahead screening and ordering: every candidate is followed through its
+   forced placements, then one bounded branching level at the open frontier.
+   Candidates whose lookahead proves a contradiction are skipped; candidates
+   whose lookahead reaches a full placement set are tried first; the others
+   are ordered by forced-chain length, then by the exact minimum surviving
+   domain of the child, then by contact score and piece area.
 4. Failed states are memoized; unique candidates are propagated immediately.
 
 Piece set:
@@ -263,6 +265,27 @@ def components_match_remaining_pieces(
     return remaining_pieces in reachable_piece_masks
 
 
+def free_component_areas(occupied: int) -> list[int]:
+    """Return the areas of the connected free-cell components, largest first."""
+    free = FULL_BOARD_MASK ^ occupied
+    areas = []
+    while free:
+        component = free & -free
+        frontier = component
+        while frontier:
+            neighbors = (
+                ((frontier & ~LEFT_EDGE_MASK) >> 1)
+                | ((frontier & ~RIGHT_EDGE_MASK) << 1)
+                | (frontier >> BOARD_SIZE)
+                | ((frontier << BOARD_SIZE) & FULL_BOARD_MASK)
+            )
+            frontier = neighbors & free & ~component
+            component |= frontier
+        areas.append(component.bit_count())
+        free &= ~component
+    return sorted(areas, reverse=True)
+
+
 def extract_obstacles(puzzle: dict) -> set[tuple[int, int]]:
     """Read obstacles from ``black_cells`` or fall back to ``layout``."""
     obstacles: set[tuple[int, int]] = set()
@@ -304,7 +327,7 @@ def solve_puzzle(
     list[int],
     dict[str, int],
 ]:
-    """Solve with propagation-screened MRV branching and LCV value ordering."""
+    """Solve with propagation-screened MRV branching and lookahead ordering."""
     grids: list[list[list[str]]] = []
     solution_placements: list[list[dict]] = []
     decision_traces: list[list[dict]] = []
@@ -322,6 +345,8 @@ def solve_puzzle(
         "dead_ends": 0,
         "memo_hits": 0,
         "component_assignment_checks": 0,
+        "lookahead_prunes": 0,
+        "lookahead_solved": 0,
     }
     occupied_mask = sum(
         1 << (row * BOARD_SIZE + column)
@@ -332,6 +357,9 @@ def solve_puzzle(
     failed_states: set[tuple[int, int]] = set()
     component_cache: dict[tuple[int, int], bool] = {}
     zero_cache: dict[tuple[int, int], bool] = {}
+    surviving_domain_cache: dict[
+        tuple[int, int], tuple[int, tuple | None, list]
+    ] = {}
 
     def compute_component_feasible(occupied: int, used_pieces: int) -> bool:
         """Check that every empty component admits an exact piece-subset fit."""
@@ -470,64 +498,164 @@ def solve_puzzle(
             + PLACEMENT_BORDER_CONTACT[mask]
         )
 
-    def child_raw_min_options(occupied: int, used_pieces: int) -> int:
-        """Least-constraining-value probe: minimum raw candidate domain."""
-        best = BOARD_SIZE * BOARD_SIZE * 2
-        free = FULL_BOARD_MASK ^ occupied
-        while free:
-            bit = free & -free
+    def child_surviving_domains(
+        occupied: int, used_pieces: int
+    ) -> tuple[int, tuple | None, list]:
+        """Minimum surviving domain of the child after one propagation step.
+
+        Returns (minimum domain, unique placement when forced, and the
+        surviving placements of the minimum-domain entity).
+        """
+        cache_key = (occupied, used_pieces)
+        cached = surviving_domain_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        best = BOARD_SIZE * BOARD_SIZE * 3
+        forced = None
+        best_options: list = []
+        free_cells = FULL_BOARD_MASK ^ occupied
+        while free_cells:
+            bit = free_cells & -free_cells
             cell = bit.bit_length() - 1
-            free ^= bit
-            count = 0
+            free_cells ^= bit
+            survivors = []
             for placement in PLACEMENTS_BY_CELL[cell]:
-                if used_pieces & (1 << placement[0]):
+                piece_index = placement[0]
+                if used_pieces & (1 << piece_index):
                     continue
                 if placement[1] & occupied:
                     continue
-                count += 1
-                if count >= best:
-                    break
-            if count < best:
-                best = count
+                child_occupied = occupied | placement[1]
+                child_used = used_pieces | (1 << piece_index)
+                if not component_feasible(child_occupied, child_used):
+                    continue
+                if (
+                    child_used != all_pieces_mask
+                    and zero_constraint(child_occupied, child_used)
+                ):
+                    continue
+                survivors.append(placement)
+            if len(survivors) < best:
+                best = len(survivors)
+                best_options = survivors
                 if best == 0:
-                    return 0
+                    surviving_domain_cache[cache_key] = (0, None, [])
+                    return (0, None, [])
+            if len(survivors) == 1 and forced is None:
+                forced = survivors[0]
         for piece_index in range(len(PIECES)):
             if used_pieces & (1 << piece_index):
                 continue
-            count = 0
+            survivors = []
             for placement in PLACEMENTS_BY_PIECE[piece_index]:
-                if not placement[1] & occupied:
-                    count += 1
-                    if count >= best:
-                        break
-            if count < best:
-                best = count
+                if placement[1] & occupied:
+                    continue
+                child_occupied = occupied | placement[1]
+                child_used = used_pieces | (1 << piece_index)
+                if not component_feasible(child_occupied, child_used):
+                    continue
+                if (
+                    child_used != all_pieces_mask
+                    and zero_constraint(child_occupied, child_used)
+                ):
+                    continue
+                survivors.append(placement)
+            if len(survivors) < best:
+                best = len(survivors)
+                best_options = survivors
                 if best == 0:
-                    return 0
-        return best
+                    surviving_domain_cache[cache_key] = (0, None, [])
+                    return (0, None, [])
+            if len(survivors) == 1 and forced is None:
+                forced = survivors[0]
+        surviving_domain_cache[cache_key] = (best, forced, best_options)
+        return best, forced, best_options
+
+    def probe_deep(
+        occupied: int,
+        used_pieces: int,
+        max_steps: int = 8,
+        branch_limit: int = 8,
+    ) -> tuple[str, int]:
+        """Follow forced placements, then one bounded branching frontier."""
+        steps = 0
+        while True:
+            if used_pieces == all_pieces_mask:
+                return ("solved", steps)
+            if not component_feasible(occupied, used_pieces):
+                return ("dead", steps)
+            if zero_constraint(occupied, used_pieces):
+                return ("dead", steps)
+            best, forced, best_options = child_surviving_domains(
+                occupied, used_pieces
+            )
+            if best == 0:
+                return ("dead", steps)
+            if forced is not None and steps < max_steps:
+                occupied |= forced[1]
+                used_pieces |= 1 << forced[0]
+                steps += 1
+                continue
+            if branch_limit and 1 < best <= branch_limit and best_options:
+                outcomes = []
+                for option in best_options:
+                    outcome, _ = probe_deep(
+                        occupied | option[1],
+                        used_pieces | (1 << option[0]),
+                        max_steps,
+                        0,
+                    )
+                    outcomes.append(outcome)
+                if "solved" in outcomes:
+                    return ("solved", steps)
+                if all(outcome == "dead" for outcome in outcomes):
+                    return ("dead", steps)
+            return ("open", steps)
 
     def order_candidates(
         options: list[tuple[int, int, int, int, int, int]],
         occupied: int,
         used_pieces: int,
-    ) -> list[tuple[int, int, int, int, int, int]]:
-        """LCV first, then wall contact, then piece area."""
+    ) -> tuple[
+        list[tuple[int, int, int, int, int, int]],
+        int,
+        dict[tuple[int, int, int, int, int, int], tuple[str, int]],
+    ]:
+        """Screen candidates by lookahead, then rank by chain length and LCV."""
+        if len(options) == 1:
+            return options, 0, {}
         scored = []
+        annotations: dict[
+            tuple[int, int, int, int, int, int], tuple[str, int]
+        ] = {}
+        lookahead_dead = 0
         for index, placement in enumerate(options):
             piece_index = placement[0]
             area = PIECES[piece_index][1] * PIECES[piece_index][2]
-            child_min = child_raw_min_options(
-                occupied | placement[1],
-                used_pieces | (1 << piece_index),
+            child_occupied = occupied | placement[1]
+            child_used = used_pieces | (1 << piece_index)
+            child_min, _, _ = child_surviving_domains(
+                child_occupied, child_used
             )
-            scored.append(
-                (
-                    (-child_min, -placement_contact(placement, occupied), -area, index),
-                    placement,
-                )
+            status, chain_steps = probe_deep(child_occupied, child_used)
+            if status == "dead":
+                stats["lookahead_prunes"] += 1
+                lookahead_dead += 1
+                continue
+            if status == "solved":
+                stats["lookahead_solved"] += 1
+            annotations[placement] = (status, chain_steps)
+            key = (
+                0 if status == "solved" else 1,
+                -chain_steps,
+                -child_min,
+                -placement_contact(placement, occupied),
+                -area,
+                index,
             )
+            scored.append((key, placement))
         scored.sort(key=lambda item: item[0])
-        return [placement for _, placement in scored]
+        return [placement for _, placement in scored], lookahead_dead, annotations
 
     def save_solution() -> None:
         board = [["." for _ in range(BOARD_SIZE)] for _ in range(BOARD_SIZE)]
@@ -595,6 +723,7 @@ def solve_puzzle(
         best_type = "cell"
         best_index = -1
         best_raw_count = 0
+        second_domain: int | None = None
 
         open_cells = [
             cell for cell in range(BOARD_SIZE * BOARD_SIZE)
@@ -626,11 +755,18 @@ def solve_puzzle(
                 stats["dead_ends"] += 1
                 failed_states.add(state)
                 return False
-            if best_options is None or len(options) < len(best_options):
+            option_count = len(options)
+            if best_options is None or option_count < len(best_options):
+                if best_options is not None and (
+                    second_domain is None or len(best_options) < second_domain
+                ):
+                    second_domain = len(best_options)
                 best_options = options
                 best_type = "cell"
                 best_index = cell
                 best_raw_count = len(raw_options)
+            elif second_domain is None or option_count < second_domain:
+                second_domain = option_count
             if len(best_options) == 1:
                 if zero_constraint(occupied, used_pieces):
                     stats["dead_ends"] += 1
@@ -660,11 +796,18 @@ def solve_puzzle(
                     stats["dead_ends"] += 1
                     failed_states.add(state)
                     return False
-                if best_options is None or len(options) < len(best_options):
+                option_count = len(options)
+                if best_options is None or option_count < len(best_options):
+                    if best_options is not None and (
+                        second_domain is None or len(best_options) < second_domain
+                    ):
+                        second_domain = len(best_options)
                     best_options = options
                     best_type = "piece"
                     best_index = piece_index
                     best_raw_count = len(raw_options)
+                elif second_domain is None or option_count < second_domain:
+                    second_domain = option_count
                 if len(best_options) == 1:
                     if zero_constraint(occupied, used_pieces):
                         stats["dead_ends"] += 1
@@ -677,18 +820,31 @@ def solve_puzzle(
             failed_states.add(state)
             return False
 
-        ordered_options = order_candidates(best_options, occupied, used_pieces)
+        (
+            ordered_options,
+            lookahead_dead,
+            lookahead_annotations,
+        ) = order_candidates(best_options, occupied, used_pieces)
+        if not ordered_options:
+            stats["dead_ends"] += 1
+            failed_states.add(state)
+            return False
         environment = (
             cell_environment(best_index, occupied)
             if best_type == "cell"
             else None
         )
+        free_cells = (FULL_BOARD_MASK ^ occupied).bit_count()
+        component_areas = free_component_areas(occupied)
         candidate_count = len(ordered_options)
 
         found_solution = False
         for chosen_index, placement in enumerate(ordered_options):
             piece_index, shape_mask, row, column, height, width = placement
             stats["placement_attempts"] += 1
+            lookahead_status, lookahead_chain = lookahead_annotations.get(
+                placement, ("", 0)
+            )
             current_placements.append(
                 (piece_index, row, column, height, width)
             )
@@ -707,6 +863,12 @@ def solve_puzzle(
                     "chosen_index": chosen_index,
                     "attempts_at_push": stats["placement_attempts"],
                     "cell_environment": environment,
+                    "second_domain": second_domain,
+                    "free_cells": free_cells,
+                    "component_areas": component_areas,
+                    "lookahead_dead": lookahead_dead,
+                    "lookahead_status": lookahead_status,
+                    "lookahead_chain": lookahead_chain,
                 }
             )
             if search(occupied | shape_mask, used_pieces | (1 << piece_index)):
@@ -800,6 +962,12 @@ def build_placement_order(trace: list[dict]) -> list[dict]:
             "chosen_index": decision["chosen_index"],
             "attempts_at_push": decision["attempts_at_push"],
             "cell_environment": decision["cell_environment"],
+            "second_domain": decision.get("second_domain"),
+            "free_cells": decision.get("free_cells"),
+            "component_areas": decision.get("component_areas"),
+            "lookahead_dead": decision.get("lookahead_dead", 0),
+            "lookahead_status": decision.get("lookahead_status", ""),
+            "lookahead_chain": decision.get("lookahead_chain", 0),
         }
         if decision["constraint_type"] == "cell":
             entry["pivot_cell_row"] = decision["pivot_cell"] // BOARD_SIZE + 1
@@ -816,35 +984,61 @@ def describe_cell_environment(
     environment: dict[str, int] | None,
     language: str,
 ) -> str:
-    """Blocker description of a pivot cell for reports."""
+    """Compact blocker summary of a pivot cell for reports."""
     if not environment:
         return ""
+    obstacle = environment.get("obstacle_neighbors", 0)
+    blocked = environment.get("blocked_neighbors", 0)
+    edge = environment.get("board_edge_sides", 0)
+    placed = blocked - obstacle
     if language == "zh":
         parts = []
-        if environment.get("blocked_neighbors"):
-            parts.append(f"邻接 {environment['blocked_neighbors']} 个已占方向")
-        if environment.get("obstacle_neighbors"):
-            parts.append(f"含 {environment['obstacle_neighbors']} 个障碍格")
-        if environment.get("board_edge_sides"):
-            parts.append(f"{environment['board_edge_sides']} 侧贴边")
-        return "，".join(parts)
+        if obstacle:
+            parts.append(f"{obstacle} 障碍")
+        if placed > 0:
+            parts.append(f"{placed} 已占")
+        if edge:
+            parts.append(f"{edge} 贴边")
+        return "、".join(parts)
     parts = []
-    if environment.get("blocked_neighbors"):
-        if environment.get("obstacle_neighbors"):
-            parts.append(
-                f"{environment['blocked_neighbors']} blocked sides incl. obstacles"
-            )
-        else:
-            parts.append(f"{environment['blocked_neighbors']} blocked sides")
-    if environment.get("board_edge_sides"):
-        parts.append(f"{environment['board_edge_sides']} edge side(s)")
+    if obstacle:
+        parts.append(f"{obstacle} obstacle")
+    if placed > 0:
+        parts.append(f"{placed} placed")
+    if edge:
+        parts.append(f"{edge} edge")
     return ", ".join(parts)
+
+
+def describe_situation(entry: dict, previous: dict | None, language: str) -> str:
+    """Board-level context worth mentioning once for this step, if any."""
+    free_cells = entry.get("free_cells")
+    areas = entry.get("component_areas") or []
+    previous_areas = (previous or {}).get("component_areas") or []
+    previous_free = (previous or {}).get("free_cells")
+    if len(areas) > 1 and len(areas) != len(previous_areas):
+        area_text = "+".join(str(area) for area in areas)
+        if language == "zh":
+            return f"局面剩 {free_cells} 格、分 {len(areas)} 区（{area_text}）且不可跨区；"
+        return (
+            f"board splits into {len(areas)} regions "
+            f"({area_text}) that pieces cannot cross; "
+        )
+    if (
+        free_cells is not None
+        and free_cells <= 16
+        and (previous_free is None or previous_free > 16)
+    ):
+        if language == "zh":
+            return f"局面仅剩 {free_cells} 格；"
+        return f"only {free_cells} cells left; "
+    return ""
 
 
 def breakthrough_lines(entries: list[dict], language: str) -> list[str]:
     """Walk through the placed pieces once, in placement order."""
     lines = []
-    for entry in entries:
+    for position, entry in enumerate(entries):
         label = entry["label"]
         size = (
             f"{entry['height']}×{entry['width']}"
@@ -856,78 +1050,110 @@ def breakthrough_lines(entries: list[dict], language: str) -> list[str]:
         excluded = entry["raw_candidates"] - candidates
         alternative = entry["chosen_index"] + 1
         attempts = entry["attempts_at_push"]
+        paths_word = "path" if attempts == 1 else "paths"
+        second = entry.get("second_domain")
+        lookahead_dead = entry.get("lookahead_dead", 0)
+        solved_ahead = entry.get("lookahead_status") == "solved"
         is_cell = entry["constraint_type"] == "cell"
+        situation = describe_situation(
+            entry, entries[position - 1] if position else None, language
+        )
         if is_cell:
             pivot_row = entry["pivot_cell_row"]
             pivot_column = entry["pivot_cell_column"]
             env = describe_cell_environment(entry.get("cell_environment"), language)
             env_text = f"（{env}）" if env and language == "zh" else f" ({env})" if env else ""
-            same = (pivot_row, pivot_column) == (row, column)
         if language == "zh":
-            if is_cell:
-                if same:
-                    anchor = f"锚点即落点({row},{column}){env_text}"
-                else:
-                    anchor = (
-                        f"锚点格({pivot_row},{pivot_column}){env_text}，"
-                        f"落({row},{column})"
-                    )
-                if candidates == 1:
-                    extra = (
-                        f"（其余 {excluded} 个候选被判定排除）" if excluded else ""
-                    )
-                    choice = f"只剩唯一合法覆盖{extra}"
-                else:
-                    extra = f"（排除 {excluded} 个候选）" if excluded else ""
-                    choice = f"{candidates} 种可行覆盖取第 {alternative} 种{extra}"
+            if is_cell and candidates == 1:
+                extra = f"（原始 {entry['raw_candidates']} 判否 {excluded}）" if excluded else ""
                 lines.append(
-                    f"第 {entry['order']} 步 · {label}（{size}）：{anchor}；"
-                    f"{choice}；累计 {attempts} 条路径。"
+                    f"第 {entry['order']} 步 · {label} {size}：{situation}"
+                    f"锚点格({pivot_row},{pivot_column}){env_text}唯一存活{extra}，"
+                    f"强制落({row},{column})；累计 {attempts} 条路径。"
                 )
                 continue
-            extra = f"（排除 {excluded} 个）" if excluded else ""
-            if candidates == 1:
-                choice = f"全盘只剩唯一可放位置{extra}，落({row},{column})"
-            else:
-                choice = (
-                    f"全盘仅剩 {candidates} 个可放位置{extra}，"
-                    f"取第 {alternative} 个落({row},{column})"
+            if is_cell:
+                second_text = (
+                    f"，次紧 {second}" if second is not None and second > candidates else ""
                 )
+                rejected_text = f"；原始 {entry['raw_candidates']} 判否 {excluded}" if excluded else ""
+                dead_text = f"，前瞻跳死 {lookahead_dead} 个" if lookahead_dead else ""
+                solved_text = "，前瞻确认直达解" if solved_ahead else ""
+                lines.append(
+                    f"第 {entry['order']} 步 · {label} {size}：{situation}"
+                    f"锚点格({pivot_row},{pivot_column}){env_text}存活 {candidates} 种"
+                    f"（全场最少{second_text}{rejected_text}）；"
+                    f"落({row},{column}) 第 {alternative}/{candidates} 种"
+                    f"{dead_text}{solved_text}；累计 {attempts} 条路径。"
+                )
+                continue
+            extra = f"；原始 {entry['raw_candidates']} 判否 {excluded}" if excluded else ""
+            if candidates == 1:
+                lines.append(
+                    f"第 {entry['order']} 步 · {label} {size}：{situation}"
+                    f"积木视角全盘唯一可放处{extra}，落({row},{column})；"
+                    f"累计 {attempts} 条路径。"
+                )
+                continue
+            second_text = (
+                f"，次紧 {second}" if second is not None and second > candidates else ""
+            )
+            dead_text = f"，前瞻跳死 {lookahead_dead} 个" if lookahead_dead else ""
+            solved_text = "，前瞻确认直达解" if solved_ahead else ""
             lines.append(
-                f"第 {entry['order']} 步 · {label}（{size}）：{choice}；"
-                f"累计 {attempts} 条路径。"
+                f"第 {entry['order']} 步 · {label} {size}：{situation}"
+                f"积木视角可放 {candidates} 处（全场最少{second_text}{extra}）；"
+                f"落({row},{column}) 第 {alternative}/{candidates} 处"
+                f"{dead_text}{solved_text}；累计 {attempts} 条路径。"
+            )
+            continue
+        if is_cell and candidates == 1:
+            extra = f" (raw {entry['raw_candidates']}, {excluded} rejected)" if excluded else ""
+            lines.append(
+                f"Step {entry['order']} · {label} {size}: {situation}"
+                f"anchor ({pivot_row},{pivot_column}){env_text}: sole "
+                f"surviving cover{extra}, forced ({row},{column}); "
+                f"{attempts} {paths_word}."
             )
             continue
         if is_cell:
-            if same:
-                anchor = f"anchor ({row},{column}){env_text}"
-            else:
-                anchor = (
-                    f"anchor ({pivot_row},{pivot_column}){env_text}, "
-                    f"placed ({row},{column})"
-                )
-            if candidates == 1:
-                extra = f" ({excluded} rejected)" if excluded else ""
-                choice = f"only legal cover{extra}"
-            else:
-                extra = f" ({excluded} rejected)" if excluded else ""
-                choice = f"cover #{alternative} of {candidates}{extra}"
+            detail_parts = []
+            if second is not None and second > candidates:
+                detail_parts.append(f"next {second}")
+            if excluded:
+                detail_parts.append(f"raw {entry['raw_candidates']}, {excluded} rejected")
+            detail = f" ({'; '.join(detail_parts)})" if detail_parts else ""
+            dead_text = f", lookahead skips {lookahead_dead}" if lookahead_dead else ""
+            solved_text = ", lookahead completes it" if solved_ahead else ""
             lines.append(
-                f"Step {entry['order']} · {label} ({size}): {anchor}; "
-                f"{choice}; {attempts} paths so far."
+                f"Step {entry['order']} · {label} {size}: {situation}"
+                f"anchor ({pivot_row},{pivot_column}){env_text} has "
+                f"{candidates} surviving covers, fewest on the board{detail}; "
+                f"place ({row},{column}) #{alternative}/{candidates}"
+                f"{dead_text}{solved_text}; {attempts} {paths_word}."
             )
             continue
-        extra = f" ({excluded} rejected)" if excluded else ""
+        extra = f" (raw {entry['raw_candidates']}, {excluded} rejected)" if excluded else ""
         if candidates == 1:
-            choice = f"only spot left on the board{extra}, placed ({row},{column})"
-        else:
-            choice = (
-                f"{candidates} spots left{extra}, "
-                f"take #{alternative} at ({row},{column})"
+            lines.append(
+                f"Step {entry['order']} · {label} {size}: {situation}"
+                f"piece view: sole spot on the board{extra}, "
+                f"placed ({row},{column}); {attempts} {paths_word}."
             )
+            continue
+        detail_parts = []
+        if second is not None and second > candidates:
+            detail_parts.append(f"next {second}")
+        if excluded:
+            detail_parts.append(f"raw {entry['raw_candidates']}, {excluded} rejected")
+        detail = f" ({'; '.join(detail_parts)})" if detail_parts else ""
+        dead_text = f", lookahead skips {lookahead_dead}" if lookahead_dead else ""
+        solved_text = ", lookahead completes it" if solved_ahead else ""
         lines.append(
-            f"Step {entry['order']} · {label} ({size}): {choice}; "
-            f"{attempts} paths so far."
+            f"Step {entry['order']} · {label} {size}: {situation}"
+            f"piece view: {candidates} spots left, fewest on the board{detail}; "
+            f"place ({row},{column}) #{alternative}/{candidates}"
+            f"{dead_text}{solved_text}; {attempts} {paths_word}."
         )
     return lines
 
@@ -1056,6 +1282,12 @@ def overall_summary(document: dict, language: str) -> dict:
     total_rejected = sum(
         puzzle["search_stats"].get("candidates_rejected", 0) for puzzle in puzzles
     )
+    total_lookahead_prunes = sum(
+        puzzle["search_stats"].get("lookahead_prunes", 0) for puzzle in puzzles
+    )
+    total_lookahead_solved = sum(
+        puzzle["search_stats"].get("lookahead_solved", 0) for puzzle in puzzles
+    )
     average_attempts = total_attempts / solved if solved else 0.0
 
     piece_shapes = {
@@ -1107,14 +1339,16 @@ def overall_summary(document: dict, language: str) -> dict:
         )
         forced_breakthrough = (
             f"强制传播与预筛：{forced_share:.0f}% 的放置是节点上的唯一存活候选，"
-            "必须立即落子；每个候选摆法在计入搜索路径前，先做“连通区域面积子集 + "
-            "积木形状可容纳 + 黑白格奇偶差”三重判定，注定失败的候选直接剪掉"
-            f"（本批共提前否决 {total_rejected} 个候选，不计入搜索路径）。"
+            "必须立即落子；每个候选摆法在计入搜索路径前，先做“连通区域面积子集和 + "
+            "积木形状可容纳 + 互斥子集分配 DP + 黑白格奇偶差”四重判定，注定失败的"
+            f"候选直接剪掉（本批共提前否决 {total_rejected} 个候选，不计入搜索路径）。"
         )
         ordering_breakthrough = (
-            "分支与排序：每一步选存活候选数最少的空格或积木（MRV）；候选摆法先按 "
-            "LCV（让后续棋盘保有最多合法摆法）排序，再按与障碍、已放积木、"
-            "棋盘边界的接触度排序，贴墙的摆法优先。"
+            "分支与排序：每一步选存活候选数最少的空格或积木（MRV）；每个候选摆法"
+            "再做深度前瞻——先沿唯一候选链强制推进，再在开放前沿试探一层分支，"
+            f"证实死路的候选直接跳过（本批 {total_lookahead_prunes} 个），"
+            f"前瞻中已排完全部的候选优先（本批 {total_lookahead_solved} 个）；"
+            "其余候选按强制链长度、子节点最少存活数（LCV）、接触度依次排序。"
         )
         status = (
             f"共 {document['puzzle_count']} 道题，已解出 {solved} 道；"
@@ -1168,9 +1402,13 @@ def overall_summary(document: dict, language: str) -> dict:
     )
     ordering_breakthrough = (
         "Branching and ordering: branch on the open cell or unused piece with "
-        "the fewest surviving candidates (MRV); order candidates by LCV "
-        "(keep the board as flexible as possible), then by contact with "
-        "obstacles, placed pieces, and board borders."
+        "the fewest surviving candidates (MRV); every candidate then gets a "
+        "deep lookahead — follow its forced placements, then probe one bounded "
+        f"branching level at the open frontier ({total_lookahead_prunes} "
+        "lookahead-dead candidates skipped in this batch, "
+        f"{total_lookahead_solved} solved-ahead candidates tried first); the "
+        "rest are ordered by forced-chain length, then by the exact minimum "
+        "surviving domain of the child (LCV), then by contact score."
     )
     status = (
         f"{solved} of {document['puzzle_count']} puzzles solved; "
@@ -1408,23 +1646,23 @@ def render_html(document: dict) -> str:
         ".puzzle-grid{display:grid;grid-template-columns:repeat(2,1fr);"
         "gap:2px 5px}"
         ".solutions{display:block}"
-        ".puzzle-card{box-sizing:border-box;padding:5px;margin:0;"
+        ".puzzle-card{box-sizing:border-box;padding:4px;margin:0;"
         "break-inside:avoid;break-inside:avoid-page;page-break-inside:avoid;"
         "box-shadow:none;border:1px solid #bbb;min-height:138mm}"
         ".solution,.numbered-board{max-width:none;break-inside:avoid;"
         "page-break-inside:avoid}"
-        ".puzzle-card header{margin-bottom:2px;gap:4px}"
-        ".puzzle-card h2{font-size:11.5px}"
-        ".status{font-size:7.5px;padding:1px 4px}"
-        ".solution h3{font-size:10px;margin:0 0 2px}"
-        ".core-summary{max-width:none;margin-top:2px;padding:3px 5px;"
-        "font-size:9.3px;line-height:1.3}"
-        ".core-summary strong{font-size:9.5px}"
-        ".core-summary ul{margin:2px 0 0;padding-left:11px}"
+        ".puzzle-card header{margin-bottom:1px;gap:4px}"
+        ".puzzle-card h2{font-size:11px}"
+        ".status{font-size:7px;padding:1px 4px}"
+        ".solution h3{font-size:10px;margin:0 0 1px}"
+        ".core-summary{max-width:none;margin-top:1px;padding:2px 4px;"
+        "font-size:9.2px;line-height:1.27}"
+        ".core-summary strong{font-size:9.6px}"
+        ".core-summary ul{margin:1px 0 0;padding-left:10px}"
         ".core-summary li{margin:0}"
-        ".numbered-board{grid-template-columns:15px repeat(8,28px) 15px;"
-        "grid-template-rows:15px repeat(8,28px) 15px;border-width:2px}"
-        ".cell{font-size:9px}.axis{font-size:7.5px}"
+        ".numbered-board{grid-template-columns:14px repeat(8,28px) 14px;"
+        "grid-template-rows:14px repeat(8,28px) 14px;border-width:2px}"
+        ".cell{font-size:9.5px}.axis{font-size:7px}"
         ".overall-summary{break-inside:avoid;page-break-inside:avoid;"
         "box-shadow:none;border:1px solid #bbb;padding:6px 8px;"
         "font-size:8.5px}"
@@ -1467,6 +1705,8 @@ def solve_all(puzzles: list[dict], limit: int) -> dict:
         "dead_ends": 0,
         "memo_hits": 0,
         "component_assignment_checks": 0,
+        "lookahead_prunes": 0,
+        "lookahead_solved": 0,
     }
     for puzzle_index, puzzle in enumerate(puzzles, start=1):
         try:

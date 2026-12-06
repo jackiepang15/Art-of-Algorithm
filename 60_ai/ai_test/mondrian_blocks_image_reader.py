@@ -187,6 +187,47 @@ def refine_board_corners(
     return refined_corners
 
 
+def colored_card_candidates(
+    image: np.ndarray, min_side: float, max_side: float
+) -> list[tuple[float, np.ndarray, np.ndarray, float]]:
+    """Return whole cards outlined by their saturated border color.
+
+    A pale card border can vanish against a bright background in grayscale
+    while staying saturated. The closed saturated mask then surrounds each
+    whole card. Only clean near-square candidates are returned so merged or
+    angled colored objects (touching cards, furniture) stay excluded.
+    """
+    hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
+    colored = ((hsv[:, :, 1] >= 50) & (hsv[:, :, 2] >= 40)).astype(np.uint8) * 255
+    colored = cv2.morphologyEx(
+        colored,
+        cv2.MORPH_CLOSE,
+        cv2.getStructuringElement(cv2.MORPH_RECT, (9, 9)),
+    )
+    contours, _ = cv2.findContours(colored, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    cards = []
+    for contour in contours:
+        area = cv2.contourArea(cv2.convexHull(contour))
+        if area < min_side * min_side * 0.5:
+            continue
+        rect = cv2.minAreaRect(contour)
+        width, height = rect[1]
+        if min(width, height) <= 0:
+            continue
+        side = max(width, height)
+        if (
+            min(width, height) < min_side
+            or side > max_side
+            or not 0.72 <= width / height <= 1.38
+            # Isolated card rings are nearly rectangular; merged borders buckle.
+            or area / (width * height) < 0.95
+        ):
+            continue
+        center = np.asarray(rect[0], dtype=np.float32)
+        cards.append((area, order_corners(cv2.boxPoints(rect)), center, side))
+    return cards
+
+
 def detect_boards(image: np.ndarray) -> list[np.ndarray]:
     """Find square boards and return their corners in reading order.
 
@@ -207,10 +248,10 @@ def detect_boards(image: np.ndarray) -> list[np.ndarray]:
 
     # Estimate board-size bounds from the shorter image dimension to reject
     # small contours such as individual cells and printed digits.
-    # Boards occupy roughly 10%-38% of the shorter image dimension in the
-    # supported photo sets; the lower bound also rejects individual cells.
+    # Boards occupy at least 10% of the shorter image dimension; close-up
+    # photos reach about 70%, so the upper bound only drops near-frame contours.
     min_side = min(image.shape[:2]) * 0.1
-    max_side = min(image.shape[:2]) * 0.38
+    max_side = min(image.shape[:2]) * 0.75
     boards = []
     for contour in contours:
         area = cv2.contourArea(contour)
@@ -294,6 +335,21 @@ def detect_boards(image: np.ndarray) -> list[np.ndarray]:
             np.linalg.norm(center - other_center) < 0.3 * min(size, other_size)
             for _, _, other_center, other_size in unique_boards
         ):
+            continue
+        unique_boards.append((area, corners, center, size))
+
+    # Pale card borders can vanish from the grayscale edge map on a bright
+    # background, while the saturated border color still outlines the whole
+    # card. Add such cards unless a detected board already spans the same card.
+    for area, corners, center, size in colored_card_candidates(
+        image, min_side, max_side
+    ):
+        overlapping = [
+            board
+            for board in unique_boards
+            if np.linalg.norm(center - board[2]) < 0.5 * size
+        ]
+        if overlapping:
             continue
         unique_boards.append((area, corners, center, size))
 
