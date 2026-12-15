@@ -1,10 +1,14 @@
 node_modules
 output
 __pycache__
+tessdata
+temp*
 
 .vscode
 .venv*
 .idea
+.venv
+.env
 *.json
 *.heic
 *.exe
@@ -15,3 +19,4 @@ __pycache__
 *.log
 *.jpg
 *.png
+*.json
