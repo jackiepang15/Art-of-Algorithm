@@ -73,7 +73,7 @@ def load_context(args):
     elif args.context:
         context_text = args.context
     else:
-        return {}
+        context_text = "{}"
 
     try:
         context = json.loads(context_text)
@@ -81,6 +81,22 @@ def load_context(args):
         raise ValueError(f"Invalid context JSON: {error}") from error
     if not isinstance(context, dict):
         raise ValueError("The context JSON must be an object.")
+
+    if not context:
+        matches_path = Path(__file__).with_name("image_matches.json")
+        try:
+            matches = json.loads(matches_path.read_text(encoding="utf-8"))
+        except OSError as error:
+            raise ValueError(f"Could not read image matches file: {matches_path}") from error
+        except json.JSONDecodeError as error:
+            raise ValueError(f"Invalid image matches JSON in {matches_path}: {error}") from error
+
+        image_path = str(args.image)
+        for match in matches:
+            if isinstance(match, dict) and match.get("image_path") == image_path:
+                return match
+        raise ValueError(f"No image match found for exact path: {image_path}")
+
     return context
 
 
@@ -124,6 +140,8 @@ def build_prompt(context, instruction):
 
 def _report_progress(stop_event, progress, started_at):
     while not stop_event.wait(1):
+        if progress["chunks"]:
+            return
         elapsed = time.monotonic() - started_at
         print(
             f"\rOllama {progress['phase']} | 已等待 {elapsed:.0f}s | "
@@ -195,6 +213,7 @@ def generate_description(image_bytes, context, instruction, model, ollama_url, t
 
     result = None
     response_parts = []
+    thinking_started = False
     try:
         with urlopen(request, timeout=timeout) as response:
             for line in response:
@@ -204,15 +223,30 @@ def generate_description(image_bytes, context, instruction, model, ollama_url, t
                 if chunk.get("error"):
                     raise RuntimeError(f"Ollama error: {chunk['error']}")
 
+                thinking = chunk.get("thinking", "")
+                if thinking:
+                    if not thinking_started:
+                        print("思考过程：", file=sys.stderr, flush=True)
+                        thinking_started = True
+                    print(thinking, end="", file=sys.stderr, flush=True)
+                    progress["phase"] = "正在思考"
+                    progress["chunks"] += 1
+                    progress["characters"] += len(thinking)
+
                 text = chunk.get("response", "")
                 if text:
                     response_parts.append(text)
+                    print(text, end="", flush=True)
                     progress["phase"] = "正在生成"
                     progress["chunks"] += 1
                     progress["characters"] += len(text)
                 if chunk.get("done"):
                     result = chunk
                     break
+        if thinking_started:
+            print(file=sys.stderr)
+        if response_parts:
+            print(flush=True)
     except HTTPError as error:
         detail = error.read().decode("utf-8", errors="replace")
         raise RuntimeError(f"Ollama returned HTTP {error.code}: {detail}") from error
@@ -252,7 +286,6 @@ def main():
         print(f"Error: {error}", file=sys.stderr)
         return 1
 
-    print(description)
     print_statistics(result, elapsed)
     return 0
 

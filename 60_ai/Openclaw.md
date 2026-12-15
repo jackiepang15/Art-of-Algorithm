@@ -53,41 +53,6 @@ export http_proxy="http://$HOST_IP:$PROXY_PORT"
 export https_proxy="http://$HOST_IP:$PROXY_PORT"
 ```
 
-## Ollama
-
-* qwen3.6:35b
-  * contextWindow: 131072
-  * maxTokens: 8192
-* gemma4:26b
-* gemma4:12b
-* qwen3.5:9b
-
-```bash
-NAME                                                    ID              SIZE     PROCESSOR          CONTEXT    UNTIL
-modelscope.cn/unsloth/qwen3.6:35b_q3_k_m                459faab7c506    18 GB    41%/59% CPU/GPU    131072     Forever
-NAME                                                    ID              SIZE     PROCESSOR          CONTEXT    UNTIL
-gemma4:26b                                              5571076f3d70    18 GB    46%/54% CPU/GPU    131072     Forever
-NAME                                                    ID              SIZE     PROCESSOR          CONTEXT    UNTIL
-modelscope.cn/unsloth/gemma-4-26B-A4B-it-GGUF:latest    5970ee2fff85    18 GB    47%/53% CPU/GPU    131072     Forever
-NAME                                                    ID              SIZE     PROCESSOR          CONTEXT    UNTIL
-modelscope.cn/unsloth/gemma-4-26B-A4B-it-GGUF:q3_k_m    52b666ed2b23    14 GB    31%/69% CPU/GPU    131072     Forever
-NAME                                                    ID              SIZE     PROCESSOR          CONTEXT    UNTIL
-modelscope.cn/unsloth/gemma-4-26B-A4B-it-GGUF:q2_k_xl   368db1f6f76c    12 GB    18%/82% CPU/GPU    131072     Forever
-NAME                                                    ID              SIZE     PROCESSOR          CONTEXT    UNTIL
-modelscope.cn/unsloth/gemma-4-26B-A4B-it-GGUF:iq2_m     e713dabc838b    11 GB    14%/86% CPU/GPU    131072     Forever
-NAME                                                    ID              SIZE     PROCESSOR          CONTEXT    UNTIL
-gemma4:12b                                              4eb23ef187e2    8.0 GB   100% GPU           131072     Forever
-NAME                                                    ID              SIZE     PROCESSOR          CONTEXT    UNTIL
-modelscope.cn/unsloth/gemma-4-12b-it-GGUF:latest        d30b707b1672    7.8 GB   100% GPU           131072     Forever
-```
-
-## Models
-
-```bash
-pip install modelscope
-modelscope download --model Qwen/Qwen3.6-35B-A3B --local_dir ./Qwen3.6-35B-A3B
-```
-
 ## Fonts
 
 ```bash

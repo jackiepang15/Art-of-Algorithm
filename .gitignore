@@ -1,8 +1,12 @@
 node_modules
 output
+__pycache__
 
 .vscode
+.venv*
 .idea
+*.json
+*.heic
 *.exe
 *.o
 *.pdf
