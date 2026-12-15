@@ -47,7 +47,7 @@ curl -fsSL https://openclaw.ai/install.sh | bash
 
 ```bash
 export HOST_IP=127.0.0.1
-export PROXY_PORT=1088
+export PROXY_PORT=2088
 export ALL_PROXY="http://$HOST_IP:$PROXY_PORT"
 export http_proxy="http://$HOST_IP:$PROXY_PORT"
 export https_proxy="http://$HOST_IP:$PROXY_PORT"
