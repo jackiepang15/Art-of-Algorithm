@@ -44,6 +44,11 @@ DONE_SUBSTRINGS = ("签到成功", "今日已签到", "领取成功", "明日再
 LEASE_RETRIES = 6
 LEASE_RETRY_DELAY = 10
 
+# Splash ads expose a skip control; the label often carries a countdown ("跳过 3").
+SPLASH_LABELS = ("跳过", "跳过广告", "Skip", "skip")
+# Ordinary dialogs are dismissed by one of these labels, never by their CTA.
+POPUP_DISMISS_LABELS = ("关闭", "我知道了", "下次再说", "暂不", "以后再说", "不再提示")
+
 
 @dataclass(frozen=True)
 class Flow:
@@ -54,6 +59,14 @@ class Flow:
     point_steps: tuple[tuple[str, int, int], ...] = ()
     pull_down_first: bool = False
     return_to_top: bool = False
+    # A full-screen promo overlay can appear after this step and swallow taps;
+    # ad_close_point is where its close button sits on a 393x852pt screen.
+    ad_after_label: str | None = None
+    ad_close_point: tuple[int, int] | None = None
+    # Best-effort label that returns a mini program to its home page on entry.
+    home_label: str | None = None
+    # Text of the launcher panel; it must disappear for the app to have opened.
+    entry_absent: str | None = None
 
 
 FLOWS = {
@@ -62,6 +75,9 @@ FLOWS = {
         title="飞猪旅行 → 我的 → 我的里程 → 签到领里程",
         app_id="com.taobao.travel",
         steps=(("我的",), ("我的里程", "里程")),
+        # The profile page shows a full-screen promo whose close button sits here.
+        ad_after_label="我的",
+        ad_close_point=(196, 652),
     ),
     "alipay": Flow(
         key="alipay",
@@ -89,6 +105,9 @@ FLOWS = {
         steps=(("飞猪", "飞猪,", "飞猪旅行"), ("我的",), ("我的里程", "里程")),
         pull_down_first=True,
         return_to_top=True,
+        # The mini program reopens on whatever page it was left on; go home first.
+        home_label="Back to Home",
+        entry_absent="Search Mini Programs",
     ),
 }
 
@@ -168,6 +187,24 @@ def _screen_elements(screen: str) -> list[tuple[str, tuple[str, ...]]]:
         if texts:
             elements.append((ref_match.group(1), texts))
     return elements
+
+
+def _has_overlay(screen: str) -> bool:
+    """A promo overlay shows up as an extra unlabeled webview on a native page."""
+    for line in screen.splitlines():
+        stripped = line.strip()
+        if stripped.endswith("webview") and _REF_RE.search(stripped):
+            return True
+    return False
+
+
+def _find_ref_containing(screen: str, needle: str) -> str | None:
+    """Return the ref of the first element whose text contains needle."""
+    folded = needle.casefold()
+    for ref, texts in _screen_elements(screen):
+        if any(folded in text.casefold() for text in texts):
+            return ref
+    return None
 
 
 def _done_text(screen: str) -> str | None:
@@ -310,6 +347,47 @@ class PhoneDriver:
                 raise CheckinError(f"未确认 {label} 所在页面，已取消坐标点击。")
             time.sleep(0.8)
 
+    def try_click(self, label: str) -> bool:
+        """Tap a label if it is on screen; used for optional navigation controls."""
+        result = self._run(("tap", label), check=False)
+        if result.returncode == 0:
+            print(f"    点击：{label}")
+            return True
+        return False
+
+    def dismiss_ad_if_overlay(self, point: tuple[int, int]) -> bool:
+        if not _has_overlay(self.snapshot()):
+            return False
+        self._run(("tap", f"{point[0]},{point[1]}"))
+        print(f"    关闭浮层广告 ({point[0]},{point[1]})")
+        return True
+
+    def dismiss_splash(self, timeout: float = 6.0) -> bool:
+        """Tap the skip control of a splash ad, waiting briefly for it to appear."""
+        deadline = time.monotonic() + timeout
+        while True:
+            screen = self.snapshot()
+            for label in SPLASH_LABELS:
+                ref = _find_ref_containing(screen, label)
+                if ref:
+                    self._run(("tap", ref), check=False)
+                    print(f"    跳过开屏广告：{label}")
+                    return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.5)
+
+    def dismiss_popup(self) -> bool:
+        """Close an ordinary dialog using its dismiss label, never its CTA."""
+        screen = self.snapshot()
+        for label in POPUP_DISMISS_LABELS:
+            ref = _find_ref_containing(screen, label)
+            if ref:
+                self._run(("tap", ref), check=False)
+                print(f"    关闭弹窗：{label}")
+                return True
+        return False
+
     def wait_for_done(self, timeout: float) -> str | None:
         deadline = time.monotonic() + timeout
         while True:
@@ -371,6 +449,7 @@ class PhoneDriver:
 def run_flow(driver: PhoneDriver, flow: Flow) -> str:
     print(f"\n[{flow.key}] {flow.title}")
     driver.launch(flow.app_id)
+    driver.dismiss_splash()
     screen = driver.snapshot()
     if "一键登录领取新人礼包" in screen or (
         "欢迎来到飞猪" in screen and "账号密码" in screen
@@ -384,8 +463,21 @@ def run_flow(driver: PhoneDriver, flow: Flow) -> str:
         point = point_steps.get(labels[0])
         if point:
             driver.click_point(labels[0], *point)
+            clicked = labels[0]
         else:
-            driver.click_any(labels)
+            clicked = driver.click_any(labels)
+        if flow.entry_absent:
+            for _ in range(3):
+                if flow.entry_absent not in driver.snapshot():
+                    break
+                print("    入口未打开，重试点击")
+                driver.try_click(clicked)
+                time.sleep(2)
+        if flow.home_label and clicked in ("飞猪", "飞猪,", "飞猪旅行"):
+            driver.dismiss_splash(timeout=3)
+            driver.try_click(flow.home_label)
+        if flow.ad_close_point and flow.ad_after_label == clicked:
+            driver.dismiss_ad_if_overlay(flow.ad_close_point)
     if flow.return_to_top:
         print("    返回里程页顶部")
         driver.scroll_to_top()
