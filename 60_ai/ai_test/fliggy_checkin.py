@@ -41,6 +41,9 @@ SIGNIN_LABELS = ("签到领", "签到领里程", "立即签到", "今日签到",
 DONE_EXACT_LABELS = {"已签到", "今日已签到", "今日已领取", "已完成"}
 DONE_SUBSTRINGS = ("签到成功", "今日已签到", "领取成功", "明日再来", "明日签到", "已连签")
 
+LEASE_RETRIES = 6
+LEASE_RETRY_DELAY = 10
+
 
 @dataclass(frozen=True)
 class Flow:
@@ -97,6 +100,35 @@ class CheckinError(RuntimeError):
     pass
 
 
+class _Tee:
+    """Mirror writes to several streams, skipping any that are unavailable.
+
+    A Scheduled Task starts this script without a console, where sys.stdout can
+    be None; writes must still reach the log file.
+    """
+
+    def __init__(self, *streams: object) -> None:
+        self._streams = [stream for stream in streams if stream is not None]
+
+    def write(self, data: str) -> int:
+        for stream in self._streams:
+            stream.write(data)  # type: ignore[attr-defined]
+            stream.flush()  # type: ignore[attr-defined]
+        return len(data)
+
+    def flush(self) -> None:
+        for stream in self._streams:
+            stream.flush()  # type: ignore[attr-defined]
+
+
+def _open_log(log_dir: Path):
+    """Open today's log file in append mode, or return None when logging is off."""
+    log_dir.mkdir(parents=True, exist_ok=True)
+    path = log_dir / f"checkin_{datetime.now():%Y%m%d}.log"
+    handle = path.open("a", encoding="utf-8", buffering=1)
+    return path, handle
+
+
 def _result_output(result: subprocess.CompletedProcess[str]) -> str:
     return "\n".join(
         part.strip() for part in (result.stdout, result.stderr) if part and part.strip()
@@ -108,6 +140,22 @@ def _decode_quoted(token: str) -> str:
         return json.loads(token)
     except json.JSONDecodeError:
         return token[1:-1]
+
+
+def _kill_tree(process: subprocess.Popen) -> None:
+    """Kill the whole tree: the npm shim spawns node, which spawns the binary.
+
+    Killing only the shim leaves phonedriver.exe running and holding the device
+    lease, which blocks every later run until it exits.
+    """
+    if os.name == "nt":
+        subprocess.run(
+            ["taskkill", "/F", "/T", "/PID", str(process.pid)],
+            capture_output=True,
+            check=False,
+        )
+    else:
+        process.kill()
 
 
 def _screen_elements(screen: str) -> list[tuple[str, tuple[str, ...]]]:
@@ -146,6 +194,27 @@ class PhoneDriver:
         self.verbose = verbose
         self.session = f"fliggy-checkin-{os.getpid()}"
 
+    def _invoke(self, command: Sequence[str]) -> subprocess.CompletedProcess[str]:
+        process = subprocess.Popen(
+            command,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        try:
+            # The first launch after the runner has been idle can take over a
+            # minute, so keep a generous headroom above the per-step timeout.
+            stdout, stderr = process.communicate(timeout=self.timeout + 120)
+        except subprocess.TimeoutExpired:
+            _kill_tree(process)
+            process.communicate()
+            raise
+        return subprocess.CompletedProcess(
+            command, process.returncode, stdout, stderr
+        )
+
     def _run(
         self, args: Sequence[str], *, check: bool = True
     ) -> subprocess.CompletedProcess[str]:
@@ -159,27 +228,28 @@ class PhoneDriver:
 
         if self.verbose:
             print("    命令:", subprocess.list2cmdline(command))
-        try:
-            result = subprocess.run(
-                command,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=self.timeout + 30,
-                check=False,
-            )
-        except subprocess.TimeoutExpired as exc:
-            raise CheckinError(f"命令超时：phonedriver {' '.join(args)}") from exc
-        except OSError as exc:
-            raise CheckinError(f"无法运行 phonedriver：{exc}") from exc
 
-        if self.verbose:
+        for attempt in range(1, LEASE_RETRIES + 1):
+            try:
+                result = self._invoke(command)
+            except subprocess.TimeoutExpired as exc:
+                raise CheckinError(f"命令超时：phonedriver {' '.join(args)}") from exc
+            except OSError as exc:
+                raise CheckinError(f"无法运行 phonedriver：{exc}") from exc
+
             output = _result_output(result)
-            if output:
-                print("    输出:", output[:2000])
+            # A crashed earlier run can hold the device lease for a while; waiting
+            # is the documented remedy for "is leased by session ...".
+            if result.returncode != 0 and "is leased by" in output:
+                if attempt < LEASE_RETRIES:
+                    print(f"    设备租约被占用，{LEASE_RETRY_DELAY} 秒后重试（{attempt}/{LEASE_RETRIES}）")
+                    time.sleep(LEASE_RETRY_DELAY)
+                    continue
+            break
+
+        if self.verbose and output:
+            print("    输出:", output[:2000])
         if check and result.returncode != 0:
-            output = _result_output(result)
             raise CheckinError(
                 f"phonedriver {args[0]} 失败（退出码 {result.returncode}）：\n{output}"
             )
@@ -362,20 +432,16 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--dry-run", action="store_true", help="只打印流程，不操作手机")
     parser.add_argument("--verbose", action="store_true", help="打印 phonedriver 命令及输出")
+    parser.add_argument(
+        "--log-dir",
+        type=Path,
+        help="日志目录，默认脚本目录下的 logs",
+    )
+    parser.add_argument("--no-log", action="store_true", help="不写日志文件")
     return parser
 
 
-def main(argv: Sequence[str] | None = None) -> int:
-    parser = build_parser()
-    args = parser.parse_args(argv)
-    if args.timeout <= 0:
-        parser.error("--timeout 必须大于 0")
-
-    flows = [FLOWS[key] for key in (args.only or FLOWS)]
-    if args.dry_run:
-        print_dry_run(flows)
-        return 0
-
+def _execute(args: argparse.Namespace, flows: Sequence[Flow]) -> int:
     try:
         driver = PhoneDriver(args.device, args.timeout, args.verbose)
     except CheckinError as exc:
@@ -407,6 +473,41 @@ def main(argv: Sequence[str] | None = None) -> int:
     for flow in flows:
         print(f"{flow.key:8s} {results.get(flow.key, '未运行')}")
     return 1 if failed else 0
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.timeout <= 0:
+        parser.error("--timeout 必须大于 0")
+
+    flows = [FLOWS[key] for key in (args.only or FLOWS)]
+    if args.dry_run:
+        print_dry_run(flows)
+        return 0
+
+    log_handle = None
+    original_stdout, original_stderr = sys.stdout, sys.stderr
+    if not args.no_log:
+        log_dir = args.log_dir or Path(__file__).resolve().parent / "logs"
+        try:
+            log_path, log_handle = _open_log(log_dir)
+        except OSError as exc:
+            print(f"警告：无法创建日志文件（{exc}），本次不记录日志。", file=sys.stderr)
+        else:
+            sys.stdout = _Tee(log_handle, original_stdout)  # type: ignore[assignment]
+            sys.stderr = _Tee(log_handle, original_stderr)  # type: ignore[assignment]
+            print(f"日志：{log_path}")
+
+    try:
+        print(f"\n===== {datetime.now():%Y-%m-%d %H:%M:%S} 开始 =====")
+        code = _execute(args, flows)
+        print(f"===== {datetime.now():%Y-%m-%d %H:%M:%S} 结束，退出码 {code} =====")
+        return code
+    finally:
+        sys.stdout, sys.stderr = original_stdout, original_stderr
+        if log_handle is not None:
+            log_handle.close()
 
 
 if __name__ == "__main__":
