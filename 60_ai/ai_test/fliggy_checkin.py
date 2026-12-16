@@ -1,0 +1,413 @@
+#!/usr/bin/env python3
+"""Daily Fliggy check-in across four endpoints via phonedriver on an iPhone.
+
+Prerequisites:
+1. phonedriver is installed and configured, and ``phonedriver doctor`` passes.
+2. The iPhone is unlocked, connected to the computer, and all four apps are signed in.
+3. The app UI language matches the entry labels used in this script.
+
+Examples:
+    python fliggy_checkin.py --dry-run
+    python fliggy_checkin.py
+    python fliggy_checkin.py --only fliggy taobao
+    python fliggy_checkin.py --device 00008140-001405293A02801C
+
+A Windows Scheduled Task that runs this script daily at 00:00 can be created with
+``setup_scheduled_task.py`` in the same directory.
+
+The Alipay endpoint only performs check-in. "1里程夺宝" (1-mile lottery) may
+consume miles, so this script never taps lottery, raffle, or payment buttons and
+never passes --autonomous.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from typing import Sequence
+
+
+SIGNIN_LABELS = ("签到领", "签到领里程", "立即签到", "今日签到", "点击签到", "签到")
+DONE_EXACT_LABELS = {"已签到", "今日已签到", "今日已领取", "已完成"}
+DONE_SUBSTRINGS = ("签到成功", "今日已签到", "领取成功", "明日再来", "明日签到", "已连签")
+
+
+@dataclass(frozen=True)
+class Flow:
+    key: str
+    title: str
+    app_id: str
+    steps: tuple[tuple[str, ...], ...]
+    point_steps: tuple[tuple[str, int, int], ...] = ()
+    pull_down_first: bool = False
+    return_to_top: bool = False
+
+
+FLOWS = {
+    "fliggy": Flow(
+        key="fliggy",
+        title="飞猪旅行 → 我的 → 我的里程 → 签到领里程",
+        app_id="com.taobao.travel",
+        steps=(("我的",), ("我的里程", "里程")),
+    ),
+    "alipay": Flow(
+        key="alipay",
+        title="Alipay → Fliggy Hotel → 我的 → 我的里程 → 签到领里程",
+        app_id="com.alipay.iphoneclient",
+        steps=(
+            ("Fliggy Hotel", "飞猪酒店"),
+            ("我的",),
+            ("我的里程", "里程"),
+        ),
+    ),
+    "taobao": Flow(
+        key="taobao",
+        title="淘宝 → 飞猪 → 里程签到 → 签到领里程",
+        app_id="com.taobao.taobao4iphone",
+        steps=(("飞猪",), ("里程签到",)),
+        # The icon group cannot be targeted individually; these coordinates are
+        # for the current 393x852pt iPhone screen.
+        point_steps=(("里程签到", 355, 290),),
+    ),
+    "wechat": Flow(
+        key="wechat",
+        title="WeChat → 下拉 → 飞猪 → 我的 → 我的里程 → 签到领里程",
+        app_id="com.tencent.xin",
+        steps=(("飞猪", "飞猪,", "飞猪旅行"), ("我的",), ("我的里程", "里程")),
+        pull_down_first=True,
+        return_to_top=True,
+    ),
+}
+
+_REF_RE = re.compile(r"(@e\d+)\b")
+_QUOTED_RE = re.compile(r'"(?:\\.|[^"\\])*"')
+
+
+class CheckinError(RuntimeError):
+    pass
+
+
+def _result_output(result: subprocess.CompletedProcess[str]) -> str:
+    return "\n".join(
+        part.strip() for part in (result.stdout, result.stderr) if part and part.strip()
+    )
+
+
+def _decode_quoted(token: str) -> str:
+    try:
+        return json.loads(token)
+    except json.JSONDecodeError:
+        return token[1:-1]
+
+
+def _screen_elements(screen: str) -> list[tuple[str, tuple[str, ...]]]:
+    elements = []
+    for line in screen.splitlines():
+        ref_match = _REF_RE.search(line)
+        if not ref_match:
+            continue
+        texts = tuple(_decode_quoted(item).strip() for item in _QUOTED_RE.findall(line))
+        if texts:
+            elements.append((ref_match.group(1), texts))
+    return elements
+
+
+def _done_text(screen: str) -> str | None:
+    for _ref, texts in _screen_elements(screen):
+        for text in texts:
+            if text in DONE_EXACT_LABELS:
+                return text
+            for marker in DONE_SUBSTRINGS:
+                if marker in text:
+                    return marker
+    return None
+
+
+class PhoneDriver:
+    def __init__(self, device: str | None, timeout: float, verbose: bool = False):
+        executable = shutil.which("phonedriver")
+        if not executable:
+            raise CheckinError(
+                "未找到 phonedriver。请先完成安装配置，并确认 phonedriver doctor 通过。"
+            )
+        self.executable = executable
+        self.device = device
+        self.timeout = timeout
+        self.verbose = verbose
+        self.session = f"fliggy-checkin-{os.getpid()}"
+
+    def _run(
+        self, args: Sequence[str], *, check: bool = True
+    ) -> subprocess.CompletedProcess[str]:
+        command = [self.executable]
+        if self.device:
+            command.extend(("--device", self.device))
+        command.extend(("--session", self.session))
+        if args[0] != "screenshot":
+            command.extend(("--timeout", str(round(self.timeout * 1000))))
+        command.extend(args)
+
+        if self.verbose:
+            print("    命令:", subprocess.list2cmdline(command))
+        try:
+            result = subprocess.run(
+                command,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=self.timeout + 30,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise CheckinError(f"命令超时：phonedriver {' '.join(args)}") from exc
+        except OSError as exc:
+            raise CheckinError(f"无法运行 phonedriver：{exc}") from exc
+
+        if self.verbose:
+            output = _result_output(result)
+            if output:
+                print("    输出:", output[:2000])
+        if check and result.returncode != 0:
+            output = _result_output(result)
+            raise CheckinError(
+                f"phonedriver {args[0]} 失败（退出码 {result.returncode}）：\n{output}"
+            )
+        return result
+
+    def launch(self, app_id: str) -> None:
+        self._run(("launch", app_id, "--restart"))
+
+    def snapshot(self) -> str:
+        result = self._run(("snapshot", "--pixels"))
+        return _result_output(result)
+
+    def swipe_down(self) -> None:
+        self._run(("swipe", "down", "--distance", "0.7"))
+
+    def scroll_to_top(self) -> None:
+        self._run(("scroll", "up", "--max", "5"))
+
+    def click_any(self, labels: Sequence[str]) -> str:
+        deadline = time.monotonic() + self.timeout
+        tap_errors: list[str] = []
+
+        while True:
+            for label in labels:
+                # Let phonedriver locate the text directly; a WebView full-text
+                # node ref may cover only a single icon, so tapping by ref is unsafe.
+                result = self._run(("tap", label), check=False)
+                output = _result_output(result)
+                if result.returncode != 0 and "elements match" in output:
+                    # "Recently used" and "Commonly used" lists may expose entries
+                    # with identical text; only disambiguate exact text duplicates.
+                    for ref, texts in _screen_elements(self.snapshot()):
+                        if label in texts:
+                            result = self._run(("tap", ref), check=False)
+                            break
+                if result.returncode == 0:
+                    print(f"    点击：{label}")
+                    return label
+                tap_errors.append(f"{label}: {_result_output(result)[:500]}")
+
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.8)
+
+        message = f"未找到可点击入口：{' / '.join(labels)}"
+        if tap_errors:
+            message += "\n最近一次点击错误：" + tap_errors[-1]
+        raise CheckinError(message)
+
+    def click_point(self, label: str, x: int, y: int) -> None:
+        deadline = time.monotonic() + self.timeout
+        while True:
+            if label in self.snapshot():
+                self._run(("tap", f"{x},{y}"))
+                print(f"    点击：{label} ({x},{y})")
+                return
+            if time.monotonic() >= deadline:
+                raise CheckinError(f"未确认 {label} 所在页面，已取消坐标点击。")
+            time.sleep(0.8)
+
+    def wait_for_done(self, timeout: float) -> str | None:
+        deadline = time.monotonic() + timeout
+        while True:
+            done = _done_text(self.snapshot())
+            if done:
+                return done
+            if time.monotonic() >= deadline:
+                return None
+            time.sleep(0.8)
+
+    def checkin(self) -> str:
+        done = self.wait_for_done(0)
+        if done:
+            return f"今日已签到（{done}）"
+
+        attempted: set[str] = set()
+        for _ in range(2):
+            labels = tuple(label for label in SIGNIN_LABELS if label not in attempted)
+            if not labels:
+                break
+            clicked = self.click_any(labels)
+            attempted.add(clicked)
+            done = self.wait_for_done(min(self.timeout, 8))
+            if done:
+                return f"签到成功（{done}）"
+
+        raise CheckinError(
+            "已尝试签到，但未检测到“已签到/签到成功/领取成功”。"
+            "请根据失败截图确认页面文案，必要时调整 SIGNIN_LABELS 或 DONE_SUBSTRINGS。"
+        )
+
+    def failure_diagnostics(self, flow_key: str) -> str:
+        directory = Path(tempfile.gettempdir()) / "fliggy_checkin"
+        directory.mkdir(parents=True, exist_ok=True)
+        stem = f"{datetime.now():%Y%m%d_%H%M%S}_{flow_key}"
+
+        snapshot_result = self._run(("snapshot", "--pixels"), check=False)
+        snapshot_path = directory / f"{stem}.txt"
+        snapshot_path.write_text(_result_output(snapshot_result), encoding="utf-8")
+        messages = [f"屏幕元素：{snapshot_path}"]
+
+        screenshot_path = directory / f"{stem}.png"
+        screenshot_result = self._run(
+            ("screenshot", "-o", str(screenshot_path)), check=False
+        )
+        if screenshot_result.returncode == 0:
+            messages.append(f"屏幕截图：{screenshot_path}")
+        else:
+            messages.append(f"截图失败：{_result_output(screenshot_result)}")
+        return "\n".join(messages)
+
+    def close(self) -> None:
+        try:
+            self._run(("release",), check=False)
+        except CheckinError:
+            pass
+
+
+def run_flow(driver: PhoneDriver, flow: Flow) -> str:
+    print(f"\n[{flow.key}] {flow.title}")
+    driver.launch(flow.app_id)
+    screen = driver.snapshot()
+    if "一键登录领取新人礼包" in screen or (
+        "欢迎来到飞猪" in screen and "账号密码" in screen
+    ):
+        raise CheckinError("飞猪旅行当前需要登录，请在手机上手动登录后重试。")
+    if flow.pull_down_first:
+        print("    下拉打开微信小程序面板")
+        driver.swipe_down()
+    point_steps = {label: (x, y) for label, x, y in flow.point_steps}
+    for labels in flow.steps:
+        point = point_steps.get(labels[0])
+        if point:
+            driver.click_point(labels[0], *point)
+        else:
+            driver.click_any(labels)
+    if flow.return_to_top:
+        print("    返回里程页顶部")
+        driver.scroll_to_top()
+    return driver.checkin()
+
+
+def print_dry_run(flows: Sequence[Flow]) -> None:
+    for index, flow in enumerate(flows, 1):
+        print(f"{index}. {flow.title}")
+        print(f"   启动：{flow.app_id} --restart")
+        if flow.pull_down_first:
+            print("   操作：swipe down --distance 0.7")
+        point_steps = {label: (x, y) for label, x, y in flow.point_steps}
+        for labels in flow.steps:
+            point = point_steps.get(labels[0])
+            suffix = f"（坐标 {point[0]},{point[1]}）" if point else ""
+            print(f"   点击：{' / '.join(labels)}{suffix}")
+        if flow.return_to_top:
+            print("   滚动：返回里程页顶部")
+        print(f"   签到：{' / '.join(SIGNIN_LABELS)}")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="使用 phonedriver 完成飞猪四个入口的签到。",
+        epilog=(
+            "示例：\n"
+            "  python fliggy_checkin.py --dry-run\n"
+            "  python fliggy_checkin.py --only fliggy taobao\n"
+            "  python fliggy_checkin.py --device 00008140-001405293A02801C"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument(
+        "--only",
+        nargs="+",
+        choices=tuple(FLOWS),
+        metavar="ENDPOINT",
+        help=f"只运行指定入口：{', '.join(FLOWS)}；默认全部运行",
+    )
+    parser.add_argument("--device", help="phonedriver 设备 id；只有一台设备时可省略")
+    parser.add_argument(
+        "--timeout", type=float, default=15, help="每步查找/等待秒数，默认 15"
+    )
+    parser.add_argument("--dry-run", action="store_true", help="只打印流程，不操作手机")
+    parser.add_argument("--verbose", action="store_true", help="打印 phonedriver 命令及输出")
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.timeout <= 0:
+        parser.error("--timeout 必须大于 0")
+
+    flows = [FLOWS[key] for key in (args.only or FLOWS)]
+    if args.dry_run:
+        print_dry_run(flows)
+        return 0
+
+    try:
+        driver = PhoneDriver(args.device, args.timeout, args.verbose)
+    except CheckinError as exc:
+        print(f"错误：{exc}", file=sys.stderr)
+        return 2
+
+    results: dict[str, str] = {}
+    failed = 0
+    try:
+        for flow in flows:
+            try:
+                results[flow.key] = run_flow(driver, flow)
+                print(f"    结果：{results[flow.key]}")
+            except CheckinError as exc:
+                failed += 1
+                results[flow.key] = f"失败：{exc}"
+                print(f"    失败：{exc}", file=sys.stderr)
+                try:
+                    print("    " + driver.failure_diagnostics(flow.key), file=sys.stderr)
+                except (CheckinError, OSError) as diagnostic_error:
+                    print(f"    无法保存失败现场：{diagnostic_error}", file=sys.stderr)
+    except KeyboardInterrupt:
+        print("\n用户中断。", file=sys.stderr)
+        return 130
+    finally:
+        driver.close()
+
+    print("\n====== 签到汇总 ======")
+    for flow in flows:
+        print(f"{flow.key:8s} {results.get(flow.key, '未运行')}")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
