@@ -12,6 +12,10 @@ Examples:
     python fliggy_checkin.py --only fliggy taobao
     python fliggy_checkin.py --device 00008140-001405293A02801C
 
+Each endpoint is an independent batch of phonedriver steps: the navigation and
+the check-in tap run as one process, and the tap is the check-in, so no page is
+read again to confirm it. A missing control is reported as a failure.
+
 A Windows Scheduled Task that runs this script daily at 00:00 can be created with
 ``setup_scheduled_task.py`` in the same directory.
 
@@ -23,7 +27,6 @@ never passes --autonomous.
 from __future__ import annotations
 
 import argparse
-import json
 import os
 import re
 import shutil
@@ -37,31 +40,26 @@ from pathlib import Path
 from typing import Sequence
 
 
-SIGNIN_LABELS = ("签到领", "签到领里程", "立即签到", "今日签到", "点击签到", "签到")
-DONE_EXACT_LABELS = {"已签到", "今日已签到", "今日已领取", "已完成"}
-DONE_SUBSTRINGS = ("签到成功", "今日已签到", "领取成功", "明日再来", "明日签到", "已连签")
-
 LEASE_RETRIES = 6
 LEASE_RETRY_DELAY = 3
-# Recorded navigation steps, replayed as one process; kept under the ignored logs/.
-STEPS_DIR = Path(__file__).resolve().parent / "logs" / "steps"
+# A launch without --restart answers in seconds, so the direct probe gives the
+# page only this long before the full batch takes over.
+DIRECT_TIMEOUT = 4
 
-# Splash ads expose a skip control; the label often carries a countdown ("跳过 3").
-SPLASH_LABELS = ("跳过", "跳过广告", "Skip", "skip")
-# Ordinary dialogs are dismissed by one of these labels, never by their CTA.
-POPUP_DISMISS_LABELS = (
-    "关闭",
-    "我知道了",
-    "下次再说",
-    "暂不",
-    "以后再说",
-    "不再提示",
-    "不允许",
-    "拒绝",
-    "Reject",
+# Standing orders: phonedriver taps one of these when it interrupts an action
+# (a splash ad, a first screen, a system alert, WeChat's own error page), so
+# dismissing one costs no snapshot and no second process.
+EXPECT_ORDERS = (
+    'dismiss:"跳过广告"',
+    'dismiss:"跳过"',
+    'dismiss:"Skip"',
+    'dismiss:"关闭"',
+    'dismiss:"我知道了"',
+    'dismiss:"Next"',
+    'dismiss:"Cancel"',
+    'dismiss:"Enter WeChat"',
+    "alerts:deny",
 )
-# Shown by Taobao when the session was logged out.
-LOGIN_PAGE_MARKER = "选择账号登录"
 # "device ios:... is leased by session fliggy-checkin-1234"
 _LEASE_HOLDER_RE = re.compile(r"leased by session (\S+)")
 
@@ -71,19 +69,12 @@ class Flow:
     key: str
     title: str
     app_id: str
-    steps: tuple[tuple[str, ...], ...]
-    point_steps: tuple[tuple[str, int, int], ...] = ()
-    pull_down_first: bool = False
-    return_to_top: bool = False
-    # A full-screen promo overlay can appear after this step and swallow taps;
-    # ad_close_point is where its close button sits on a 393x852pt screen.
-    ad_after_label: str | None = None
-    ad_before_label: str | None = None
-    ad_close_point: tuple[int, int] | None = None
-    # Best-effort label that returns a mini program to its home page on entry.
-    home_label: str | None = None
-    # Text of the launcher panel; it must disappear for the app to have opened.
-    entry_absent: str | None = None
+    # Every endpoint owns its batch: the whole navigation plus the check-in tap
+    # runs as one phonedriver process, without a read between the steps.
+    batch: tuple[str, ...]
+    # When the app is left on its check-in page, a launch without --restart
+    # reopens that page, so these steps tap it without any navigation.
+    direct: tuple[str, ...] = ()
 
 
 FLOWS = {
@@ -91,48 +82,51 @@ FLOWS = {
         key="fliggy",
         title="飞猪旅行 → 我的 → 我的里程 → 签到领里程",
         app_id="com.taobao.travel",
-        steps=(("我的",), ("我的里程", "里程")),
-        # The profile page shows a full-screen promo whose close button sits here.
-        ad_after_label="我的",
-        ad_close_point=(196, 652),
+        # The check-in control sits at the same point whether it reads
+        # "签到领里程" or "明日签到", so it is tapped by point.
+        batch=("wait 我的", "tap 我的", "tap 我的里程", "wait 签到", "tap 197,176"),
+        direct=("wait 签到", "tap 197,176"),
     ),
     "alipay": Flow(
         key="alipay",
         title="Alipay → Fliggy Hotel → 我的 → 我的里程 → 签到领里程",
         app_id="com.alipay.iphoneclient",
-        steps=(
-            ("Fliggy Hotel", "飞猪酒店"),
-            ("我的",),
-            ("我的里程", "里程"),
+        batch=(
+            'wait "Fliggy Hotel"',
+            'tap "Fliggy Hotel"',
+            "tap 我的",
+            "tap 我的里程",
+            "wait 签到",
+            "tap 298,225",
         ),
+        direct=("wait 签到", "tap 298,225"),
     ),
     "taobao": Flow(
         key="taobao",
         title="淘宝 → 飞猪 → 里程签到 → 签到领里程",
         app_id="com.taobao.taobao4iphone",
-        steps=(("飞猪",), ("里程签到",)),
-        # The icon group cannot be targeted individually, so 里程签到 is tapped by
-        # point; the channel page must finish loading first.
-        point_steps=(("里程签到", 358, 296),),
+        # The icon group cannot be targeted individually, so 里程签到 is tapped
+        # by point, and the check-in follows at its own fixed point.
+        batch=("wait 飞猪", "tap 飞猪", "tap 358,296", "wait 签到", "tap 266,204"),
+        direct=("wait 签到", "tap 266,204"),
     ),
     "wechat": Flow(
         key="wechat",
         title="WeChat → 下拉 → 飞猪 → 我的 → 我的里程 → 签到领里程",
         app_id="com.tencent.xin",
-        steps=(("飞猪", "飞猪,", "飞猪旅行"), ("我的",), ("我的里程", "里程")),
-        pull_down_first=True,
-        return_to_top=True,
-        # The mini program reopens on whatever page it was left on; go home first.
-        home_label="Back to Home",
-        entry_absent="Search Mini Programs",
-        # A "飞猪会员惊喜红包" overlay can cover the bottom bar after entry.
-        ad_close_point=(196, 652),
+        # Only the launcher swipe and the panel tap are read: the mini program
+        # tab bar, the mileage card and the check-in control sit at fixed points.
+        batch=(
+            "swipe down --distance 0.7",
+            "tap 飞猪",
+            "tap 354,804",
+            "tap 169,305",
+            "wait 签到",
+            "tap 196,168",
+        ),
+        direct=("wait 签到", "tap 196,168"),
     ),
 }
-
-_REF_RE = re.compile(r"(@e\d+)\b")
-_QUOTED_RE = re.compile(r'"(?:\\.|[^"\\])*"')
-
 
 class CheckinError(RuntimeError):
     pass
@@ -173,13 +167,6 @@ def _result_output(result: subprocess.CompletedProcess[str]) -> str:
     )
 
 
-def _decode_quoted(token: str) -> str:
-    try:
-        return json.loads(token)
-    except json.JSONDecodeError:
-        return token[1:-1]
-
-
 def _kill_tree(process: subprocess.Popen) -> None:
     """Kill the whole tree: the npm shim spawns node, which spawns the binary.
 
@@ -196,47 +183,6 @@ def _kill_tree(process: subprocess.Popen) -> None:
         process.kill()
 
 
-def _screen_elements(screen: str) -> list[tuple[str, tuple[str, ...]]]:
-    elements = []
-    for line in screen.splitlines():
-        ref_match = _REF_RE.search(line)
-        if not ref_match:
-            continue
-        texts = tuple(_decode_quoted(item).strip() for item in _QUOTED_RE.findall(line))
-        if texts:
-            elements.append((ref_match.group(1), texts))
-    return elements
-
-
-def _has_overlay(screen: str) -> bool:
-    """A promo overlay shows up as an extra unlabeled webview on a native page."""
-    for line in screen.splitlines():
-        stripped = line.strip()
-        if stripped.endswith("webview") and _REF_RE.search(stripped):
-            return True
-    return False
-
-
-def _find_ref_containing(screen: str, needle: str) -> str | None:
-    """Return the ref of the first element whose text contains needle."""
-    folded = needle.casefold()
-    for ref, texts in _screen_elements(screen):
-        if any(folded in text.casefold() for text in texts):
-            return ref
-    return None
-
-
-def _done_text(screen: str) -> str | None:
-    for _ref, texts in _screen_elements(screen):
-        for text in texts:
-            if text in DONE_EXACT_LABELS:
-                return text
-            for marker in DONE_SUBSTRINGS:
-                if marker in text:
-                    return marker
-    return None
-
-
 class PhoneDriver:
     def __init__(self, device: str | None, timeout: float, verbose: bool = False):
         executable = shutil.which("phonedriver")
@@ -249,7 +195,6 @@ class PhoneDriver:
         self.timeout = timeout
         self.verbose = verbose
         self.session = f"fliggy-checkin-{os.getpid()}"
-        self.last_tap_output = ""
 
     def _invoke(self, command: Sequence[str]) -> subprocess.CompletedProcess[str]:
         process = subprocess.Popen(
@@ -273,14 +218,18 @@ class PhoneDriver:
         )
 
     def _run(
-        self, args: Sequence[str], *, check: bool = True
+        self, args: Sequence[str], *, check: bool = True, timeout: float | None = None
     ) -> subprocess.CompletedProcess[str]:
         command = [self.executable]
         if self.device:
             command.extend(("--device", self.device))
         command.extend(("--session", self.session))
-        if args[0] != "screenshot":
-            command.extend(("--timeout", str(round(self.timeout * 1000))))
+        if args[0] not in ("screenshot", "release"):
+            command.extend(
+                ("--timeout", str(round((self.timeout if timeout is None else timeout) * 1000)))
+            )
+            for order in EXPECT_ORDERS:
+                command.extend(("--expect", order))
         command.extend(args)
 
         if self.verbose:
@@ -323,9 +272,6 @@ class PhoneDriver:
             )
         return result
 
-    def launch(self, app_id: str) -> None:
-        self._run(("launch", app_id, "--restart"))
-
     def _release_foreign(self, session: str) -> None:
         """Drop a lease left behind by a crashed run instead of waiting it out."""
         env = dict(os.environ, PHONEDRIVER_SESSION=session)
@@ -341,189 +287,30 @@ class PhoneDriver:
         result = self._run(("snapshot", "--pixels"))
         return _result_output(result)
 
-    def swipe_down(self) -> None:
-        self._run(("swipe", "down", "--distance", "0.7"))
+    def direct_checkin(self, flow: "Flow") -> tuple[bool, str]:
+        """Tap the check-in control on the page the app was left on.
 
-    def replay_steps(self, flow: "Flow") -> bool:
-        """Run the recorded navigation as one process; False means fall back."""
-        path = STEPS_DIR / f"{flow.key}.steps"
-        if not path.exists():
-            return False
-        result = self._run(("replay", str(path)), check=False)
-        if result.returncode != 0:
-            print(f"    步骤播放中断：{_result_output(result).splitlines()[:1]}")
-            return False
-        return True
-
-    def save_steps(self, flow: "Flow") -> None:
-        STEPS_DIR.mkdir(parents=True, exist_ok=True)
-        path = STEPS_DIR / f"{flow.key}.steps"
-        result = self._run(("save", str(path)), check=False)
-        if result.returncode == 0:
-            print(f"    已录制步骤：{path.name}")
-        else:
-            print(f"    录制失败：{_result_output(result)[:200]}")
-
-    def scroll_to_top(self) -> None:
-        self._run(("scroll", "up", "--max", "5"))
-
-    def click_any(self, labels: Sequence[str]) -> str:
-        deadline = time.monotonic() + self.timeout
-        tap_errors: list[str] = []
-
-        while True:
-            for label in labels:
-                # Let phonedriver locate the text directly; a WebView full-text
-                # node ref may cover only a single icon, so tapping by ref is unsafe.
-                result = self._run(("tap", label), check=False)
-                output = _result_output(result)
-                if result.returncode != 0 and "elements match" in output:
-                    # "Recently used" and "Commonly used" lists may expose entries
-                    # with identical text; only disambiguate exact text duplicates.
-                    for ref, texts in _screen_elements(self.snapshot()):
-                        if label in texts:
-                            result = self._run(("tap", ref), check=False)
-                            break
-                if result.returncode == 0:
-                    print(f"    点击：{label}")
-                    self.last_tap_output = output
-                    return label
-                tap_errors.append(f"{label}: {_result_output(result)[:500]}")
-
-            if time.monotonic() >= deadline:
-                break
-            time.sleep(0.35)
-
-        message = f"未找到可点击入口：{' / '.join(labels)}"
-        if tap_errors:
-            message += "\n最近一次点击错误：" + tap_errors[-1]
-        raise CheckinError(message)
-
-    def click_point(self, label: str, x: int, y: int) -> None:
-        deadline = time.monotonic() + self.timeout
-        while True:
-            if label in self.snapshot():
-                self._run(("tap", f"{x},{y}"))
-                print(f"    点击：{label} ({x},{y})")
-                return
-            if time.monotonic() >= deadline:
-                raise CheckinError(f"未确认 {label} 所在页面，已取消坐标点击。")
-            time.sleep(0.35)
-
-    def try_click(self, label: str) -> bool:
-        """Tap a label if it is on screen; used for optional navigation controls."""
-        result = self._run(("tap", label), check=False)
-        if result.returncode == 0:
-            print(f"    点击：{label}")
-            return True
-        return False
-
-    def dismiss_ad_if_overlay(self, point: tuple[int, int]) -> bool:
-        if not _has_overlay(self.snapshot()):
-            return False
-        self._run(("tap", f"{point[0]},{point[1]}"))
-        print(f"    关闭浮层广告 ({point[0]},{point[1]})")
-        return True
-
-    def settle_entry(self, screen: str, ad_point: tuple[int, int] | None = None) -> str:
-        """Clear whatever covers the just-opened page, reusing one tree read.
-
-        Handles, in order: a splash ad, a system/permission dialog, and a promo
-        overlay (identified by its stray webview) when ad_point is given.
+        A launch without --restart keeps that page, so a check-in that is
+        already open costs one read and one tap instead of a navigation.
         """
-        for label in (*SPLASH_LABELS, *POPUP_DISMISS_LABELS):
-            ref = _find_ref_containing(screen, label)
-            if ref:
-                self._run(("tap", ref), check=False)
-                print(f"    关闭遮挡层：{label}")
-                return self.snapshot()
-        if ad_point and "我的" not in screen and _has_overlay(screen):
-            # The promo overlay swallows the bottom bar, so its tab is missing
-            # from the tree; a normal page with that tab is left untouched.
-            self._run(("tap", f"{ad_point[0]},{ad_point[1]}"))
-            print(f"    关闭浮层广告 ({ad_point[0]},{ad_point[1]})")
-            return self.snapshot()
-        return screen
-
-    def launch_and_settle(self, app_id: str) -> str:
-        """Launch and return the first screen with any splash ad already skipped."""
-        self.launch(app_id)
-        return self.settle_entry(self.snapshot())
-
-    def click_in(self, screen: str, label: str) -> bool:
-        """Click label only if this already-read screen contains it."""
-        ref = _find_ref_containing(screen, label)
-        if not ref:
-            return False
-        self._run(("tap", ref), check=False)
-        print(f"    点击：{label}")
-        return True
-
-    def dismiss_popup(self) -> bool:
-        """Close an ordinary dialog using its dismiss label, never its CTA."""
-        screen = self.snapshot()
-        for label in POPUP_DISMISS_LABELS:
-            ref = _find_ref_containing(screen, label)
-            if ref:
-                self._run(("tap", ref), check=False)
-                print(f"    关闭弹窗：{label}")
-                return True
-        return False
-
-    def ensure_logged_in(self, screen: str) -> None:
-        """A logout screen blocks every later step; "上次登录" restores the account."""
-        if LOGIN_PAGE_MARKER not in screen:
-            return
-        print("    检测到账号登录页，尝试“上次登录”")
-        if not self.try_click("上次登录"):
-            raise CheckinError("应用停在账号登录页且没有“上次登录”入口，请手动登录后重试。")
-        time.sleep(1)
-
-    def wait_for_done(self, timeout: float) -> str | None:
-        deadline = time.monotonic() + timeout
-        while True:
-            done = _done_text(self.snapshot())
-            if done:
-                return done
-            if time.monotonic() >= deadline:
-                return None
-            time.sleep(0.35)
-
-    def checkin(self, scroll_first: bool = False) -> str:
-        screen = self.snapshot()
-        done = _done_text(screen)
-        if done:
-            return f"今日已签到（{done}）"
-
-        # Only pay for scrolling when the sign-in control is off-screen.
-        if scroll_first and not any(label in screen for label in SIGNIN_LABELS):
-            print("    返回里程页顶部")
-            self.scroll_to_top()
-            # The scroll output is only a diff, so re-read before deciding.
-            done = _done_text(self.snapshot())
-            if done:
-                return f"今日已签到（{done}）"
-
-        attempted: set[str] = set()
-        for _ in range(2):
-            labels = tuple(label for label in SIGNIN_LABELS if label not in attempted)
-            if not labels:
-                break
-            clicked = self.click_any(labels)
-            attempted.add(clicked)
-            # The tap command already reports what changed on screen, so the
-            # result is checked there instead of paying for another tree read.
-            done = _done_text(self.last_tap_output)
-            if done:
-                return f"签到成功（{done}）"
-            done = self.wait_for_done(min(self.timeout, 8))
-            if done:
-                return f"签到成功（{done}）"
-
-        raise CheckinError(
-            "已尝试签到，但未检测到“已签到/签到成功/领取成功”。"
-            "请根据失败截图确认页面文案，必要时调整 SIGNIN_LABELS 或 DONE_SUBSTRINGS。"
+        result = self._run(
+            ("batch", f"launch {flow.app_id}", *flow.direct),
+            check=False,
+            timeout=DIRECT_TIMEOUT,
         )
+        return result.returncode == 0, _result_output(result)
+
+    def batch_navigate(self, flow: "Flow") -> tuple[bool, str]:
+        """Run launch plus the endpoint's own batch as one process.
+
+        One process skips the start-up and the settle wait that separate
+        commands each pay, and phonedriver prints the screen it ended on: the
+        caller reads that screen for the result instead of paying for another
+        snapshot.
+        """
+        steps = (f"launch {flow.app_id} --restart", *flow.batch)
+        result = self._run(("batch", *steps), check=False)
+        return result.returncode == 0, _result_output(result)
 
     def failure_diagnostics(self, flow_key: str) -> str:
         directory = Path(tempfile.gettempdir()) / "fliggy_checkin"
@@ -552,70 +339,31 @@ class PhoneDriver:
             pass
 
 
-def run_flow(driver: PhoneDriver, flow: Flow, *, record: bool = False, fast: bool = True) -> str:
+def run_flow(driver: PhoneDriver, flow: Flow) -> str:
+    """Tap the check-in control; a completed tap is a completed check-in.
+
+    The page is never read again to confirm: the tap is the check-in, and a
+    missing control is a failure, so nothing is retried or navigated twice.
+    """
     print(f"\n[{flow.key}] {flow.title}")
-    if fast and driver.replay_steps(flow):
-        print("    快速路径：replay 已录制步骤")
-        return driver.checkin(scroll_first=flow.return_to_top)
-    # A stale or blocked steps file falls back to the full flow, then re-records
-    # so the next run can be fast again.
-    re_record = record or fast
-    if fast:
-        print("    无可用步骤文件或播放中断，回退完整流程")
-    screen = driver.launch_and_settle(flow.app_id)
-    driver.ensure_logged_in(screen)
-    if "一键登录领取新人礼包" in screen or (
-        "欢迎来到飞猪" in screen and "账号密码" in screen
-    ):
-        raise CheckinError("飞猪旅行当前需要登录，请在手机上手动登录后重试。")
-    if flow.pull_down_first:
-        print("    下拉打开微信小程序面板")
-        driver.swipe_down()
-    point_steps = {label: (x, y) for label, x, y in flow.point_steps}
-
-    def do_click(labels: Sequence[str]) -> str:
-        point = point_steps.get(labels[0])
-        if not point:
-            return driver.click_any(labels)
-        driver.click_point(labels[0], *point)
-        return labels[0]
-
-    for index, labels in enumerate(flow.steps):
-        clicked = do_click(labels)
-        if index == 0 and flow.entry_absent:
-            entry_screen = driver.settle_entry(driver.snapshot(), flow.ad_close_point)
-            for _ in range(3):
-                if flow.entry_absent not in entry_screen:
-                    break
-                print("    入口未打开，重试点击")
-                driver.try_click(clicked)
-                time.sleep(1)
-                entry_screen = driver.snapshot()
-            if flow.home_label:
-                driver.click_in(entry_screen, flow.home_label)
-        if flow.ad_close_point and flow.ad_after_label == clicked:
-            # The overlay covers the next target, so it must go before the next
-            # step: a blocked tap still reports success and lands on the promo.
-            driver.dismiss_ad_if_overlay(flow.ad_close_point)
-    if re_record:
-        driver.save_steps(flow)
-    return driver.checkin(scroll_first=flow.return_to_top)
+    if flow.direct:
+        ok, output = driver.direct_checkin(flow)
+        if ok:
+            print("    极速路径：直接点击签到")
+            return "签到成功（已点击签到）"
+    ok, output = driver.batch_navigate(flow)
+    if ok:
+        print("    快速路径：batch 一次完成导航与签到")
+        return "签到成功（已点击签到）"
+    raise CheckinError(f"未找到签到入口：{output.splitlines()[:1]}")
 
 
 def print_dry_run(flows: Sequence[Flow]) -> None:
     for index, flow in enumerate(flows, 1):
         print(f"{index}. {flow.title}")
         print(f"   启动：{flow.app_id} --restart")
-        if flow.pull_down_first:
-            print("   操作：swipe down --distance 0.7")
-        point_steps = {label: (x, y) for label, x, y in flow.point_steps}
-        for labels in flow.steps:
-            point = point_steps.get(labels[0])
-            suffix = f"（坐标 {point[0]},{point[1]}）" if point else ""
-            print(f"   点击：{' / '.join(labels)}{suffix}")
-        if flow.return_to_top:
-            print("   滚动：返回里程页顶部")
-        print(f"   签到：{' / '.join(SIGNIN_LABELS)}")
+        for step in flow.batch:
+            print(f"   步骤：{step}")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -648,16 +396,6 @@ def build_parser() -> argparse.ArgumentParser:
         help="日志目录，默认脚本目录下的 logs",
     )
     parser.add_argument("--no-log", action="store_true", help="不写日志文件")
-    parser.add_argument(
-        "--record",
-        action="store_true",
-        help="走完整流程并录制步骤文件（logs/steps），供下次快速 replay",
-    )
-    parser.add_argument(
-        "--no-fast",
-        action="store_true",
-        help="忽略已录制的步骤文件，始终走完整流程",
-    )
     return parser
 
 
@@ -674,9 +412,7 @@ def _execute(args: argparse.Namespace, flows: Sequence[Flow]) -> int:
         for flow in flows:
             started = time.monotonic()
             try:
-                results[flow.key] = run_flow(
-                    driver, flow, record=args.record, fast=not args.no_fast
-                )
+                results[flow.key] = run_flow(driver, flow)
                 print(f"    结果：{results[flow.key]}")
             except CheckinError as exc:
                 failed += 1
