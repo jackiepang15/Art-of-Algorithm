@@ -43,6 +43,8 @@ DONE_SUBSTRINGS = ("签到成功", "今日已签到", "领取成功", "明日再
 
 LEASE_RETRIES = 6
 LEASE_RETRY_DELAY = 3
+# Recorded navigation steps, replayed as one process; kept under the ignored logs/.
+STEPS_DIR = Path(__file__).resolve().parent / "logs" / "steps"
 
 # Splash ads expose a skip control; the label often carries a countdown ("跳过 3").
 SPLASH_LABELS = ("跳过", "跳过广告", "Skip", "skip")
@@ -342,6 +344,26 @@ class PhoneDriver:
     def swipe_down(self) -> None:
         self._run(("swipe", "down", "--distance", "0.7"))
 
+    def replay_steps(self, flow: "Flow") -> bool:
+        """Run the recorded navigation as one process; False means fall back."""
+        path = STEPS_DIR / f"{flow.key}.steps"
+        if not path.exists():
+            return False
+        result = self._run(("replay", str(path)), check=False)
+        if result.returncode != 0:
+            print(f"    步骤播放中断：{_result_output(result).splitlines()[:1]}")
+            return False
+        return True
+
+    def save_steps(self, flow: "Flow") -> None:
+        STEPS_DIR.mkdir(parents=True, exist_ok=True)
+        path = STEPS_DIR / f"{flow.key}.steps"
+        result = self._run(("save", str(path)), check=False)
+        if result.returncode == 0:
+            print(f"    已录制步骤：{path.name}")
+        else:
+            print(f"    录制失败：{_result_output(result)[:200]}")
+
     def scroll_to_top(self) -> None:
         self._run(("scroll", "up", "--max", "5"))
 
@@ -530,8 +552,16 @@ class PhoneDriver:
             pass
 
 
-def run_flow(driver: PhoneDriver, flow: Flow) -> str:
+def run_flow(driver: PhoneDriver, flow: Flow, *, record: bool = False, fast: bool = True) -> str:
     print(f"\n[{flow.key}] {flow.title}")
+    if fast and driver.replay_steps(flow):
+        print("    快速路径：replay 已录制步骤")
+        return driver.checkin(scroll_first=flow.return_to_top)
+    # A stale or blocked steps file falls back to the full flow, then re-records
+    # so the next run can be fast again.
+    re_record = record or fast
+    if fast:
+        print("    无可用步骤文件或播放中断，回退完整流程")
     screen = driver.launch_and_settle(flow.app_id)
     driver.ensure_logged_in(screen)
     if "一键登录领取新人礼包" in screen or (
@@ -567,6 +597,8 @@ def run_flow(driver: PhoneDriver, flow: Flow) -> str:
             # The overlay covers the next target, so it must go before the next
             # step: a blocked tap still reports success and lands on the promo.
             driver.dismiss_ad_if_overlay(flow.ad_close_point)
+    if re_record:
+        driver.save_steps(flow)
     return driver.checkin(scroll_first=flow.return_to_top)
 
 
@@ -616,6 +648,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="日志目录，默认脚本目录下的 logs",
     )
     parser.add_argument("--no-log", action="store_true", help="不写日志文件")
+    parser.add_argument(
+        "--record",
+        action="store_true",
+        help="走完整流程并录制步骤文件（logs/steps），供下次快速 replay",
+    )
+    parser.add_argument(
+        "--no-fast",
+        action="store_true",
+        help="忽略已录制的步骤文件，始终走完整流程",
+    )
     return parser
 
 
@@ -632,7 +674,9 @@ def _execute(args: argparse.Namespace, flows: Sequence[Flow]) -> int:
         for flow in flows:
             started = time.monotonic()
             try:
-                results[flow.key] = run_flow(driver, flow)
+                results[flow.key] = run_flow(
+                    driver, flow, record=args.record, fast=not args.no_fast
+                )
                 print(f"    结果：{results[flow.key]}")
             except CheckinError as exc:
                 failed += 1
