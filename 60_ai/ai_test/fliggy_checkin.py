@@ -283,10 +283,6 @@ class PhoneDriver:
         )
         print(f"    释放残留会话：{session}")
 
-    def snapshot(self) -> str:
-        result = self._run(("snapshot", "--pixels"))
-        return _result_output(result)
-
     def direct_checkin(self, flow: "Flow") -> tuple[bool, str]:
         """Tap the check-in control on the page the app was left on.
 
