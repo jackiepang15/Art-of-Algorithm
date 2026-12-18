@@ -154,9 +154,9 @@ class _Tee:
 
 
 def _open_log(log_dir: Path):
-    """Open today's log file in append mode, or return None when logging is off."""
+    """Open the script's log in append mode; runs from different days share it."""
     log_dir.mkdir(parents=True, exist_ok=True)
-    path = log_dir / f"checkin_{datetime.now():%Y%m%d}.log"
+    path = log_dir / "fliggy_checkin.log"
     handle = path.open("a", encoding="utf-8", buffering=1)
     return path, handle
 
