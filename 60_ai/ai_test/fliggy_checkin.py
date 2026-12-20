@@ -106,9 +106,20 @@ FLOWS = {
         title="淘宝 → 飞猪 → 里程签到 → 签到领里程",
         app_id="com.taobao.taobao4iphone",
         # The icon group cannot be targeted individually, so 里程签到 is tapped
-        # by point, and the check-in follows at its own fixed point.
-        batch=("wait 飞猪", "tap 飞猪", "tap 358,296", "wait 签到", "tap 266,204"),
-        direct=("wait 签到", "tap 266,204"),
+        # by point. Both waits matter: the channel page must be loaded before
+        # the point is tapped, and "我的里程" must be on screen before the
+        # check-in point is tapped, or a blind tap lands on the channel page.
+        # There is no direct path: the home page also shows "红包签到", so a
+        # restored page cannot prove that the mileage page is open.
+        batch=(
+            "wait 飞猪",
+            "tap 飞猪",
+            "wait 里程",
+            "tap 350,270",
+            "wait 我的里程",
+            "wait 签到",
+            "tap 196,290",
+        ),
     ),
     "wechat": Flow(
         key="wechat",
@@ -116,15 +127,24 @@ FLOWS = {
         app_id="com.tencent.xin",
         # Only the launcher swipe and the panel tap are read: the mini program
         # tab bar, the mileage card and the check-in control sit at fixed points.
+        # The mini program restores its last scroll position, which can leave
+        # the check-in card above the viewport, so the page is scrolled back up
+        # before the control is expected.
         batch=(
             "swipe down --distance 0.7",
             "tap 飞猪",
             "tap 354,804",
             "tap 169,305",
+            "scroll up --max 3",
             "wait 签到",
             "tap 196,168",
         ),
-        direct=("wait 签到", "tap 196,168"),
+        direct=(
+            "wait 里程福利中心",
+            "scroll up --max 3",
+            "wait 签到",
+            "tap 196,168",
+        ),
     ),
 }
 

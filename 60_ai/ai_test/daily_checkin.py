@@ -129,43 +129,49 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     log = _Log(LOG_PATH, sys.stdout)
     run_started = time.monotonic()
-    results: list[tuple[str, int, float]] = []
+    # One entry per task, holding every attempt; the last one is the outcome.
+    results: dict[int, list[tuple[int, float]]] = {}
     try:
         log.write(BANNER)
         log.write(f"每日签到  {datetime.now():%Y-%m-%d %H:%M:%S}  共 {len(TASKS)} 个任务")
         log.write(BANNER)
 
         for index, (title, command) in enumerate(TASKS, 1):
+            code, elapsed = _run_and_log(log, f"[{index}/{len(TASKS)}]", title, command, extra)
+            results.setdefault(index, []).append((code, elapsed))
+
+        failed = [index for index, tries in results.items() if tries[-1][0] != 0]
+        if failed:
+            # A failed task can be a timing hiccup (a slow page, a popup), so it
+            # is run once more and its second attempt becomes the outcome.
             log.write()
-            log.write(f"[{index}/{len(TASKS)}] {title}")
-            log.write(f"  开始  {datetime.now():%H:%M:%S}")
-            try:
-                code, elapsed, output = _run_task(command, extra)
-            except KeyboardInterrupt:
-                log.write("  结果  用户中断")
-                raise
-            status = "完成" if code == 0 else f"失败（退出码 {code}）"
-            log.write(f"  结束  {datetime.now():%H:%M:%S}")
-            log.write(f"  用时  {elapsed:.1f}s")
-            log.write(f"  结果  {status}")
-            if output:
-                log.write(RULE)
-                for line in output.splitlines():
-                    log.write(f"      {line}" if line.strip() else "")
-                log.write(RULE)
-            results.append((title, code, elapsed))
+            log.write(BANNER)
+            log.write(f"补救重试  {len(failed)} 个任务失败，各重新执行一次")
+            log.write(BANNER)
+            for number, index in enumerate(failed, 1):
+                title, command = TASKS[index - 1]
+                code, elapsed = _run_and_log(
+                    log, f"[补救 {number}/{len(failed)}]", title, command, extra
+                )
+                results[index].append((code, elapsed))
     except KeyboardInterrupt:
         log.write()
         log.write("已中断，不再执行剩余任务")
     finally:
         total = time.monotonic() - run_started
-        failed = sum(1 for _title, code, _elapsed in results if code)
+        failed = sum(1 for tries in results.values() if tries[-1][0] != 0)
         log.write()
         log.write(BANNER)
         log.write(f"汇总  {datetime.now():%Y-%m-%d %H:%M:%S}")
-        for title, code, elapsed in results:
+        for index in sorted(results):
+            title = TASKS[index - 1][0]
+            tries = results[index]
+            code, _elapsed = tries[-1]
             state = "完成" if code == 0 else "失败"
-            log.write(f"  {title}：{state}（{elapsed:.1f}s）")
+            note = ""
+            if len(tries) > 1:
+                note = "，补救后成功" if code == 0 else "，补救仍失败"
+            log.write(f"  {title}：{state}（{sum(t for _c, t in tries):.1f}s{note}）")
         skipped = len(TASKS) - len(results)
         if skipped:
             log.write(f"  未执行 {skipped} 个任务")
@@ -177,6 +183,34 @@ def main(argv: Sequence[str] | None = None) -> int:
         log.close()
 
     return 1 if failed else 0
+
+
+def _run_and_log(
+    log: _Log,
+    label: str,
+    title: str,
+    command: Sequence[str],
+    extra: Sequence[str],
+) -> tuple[int, float]:
+    """Run one task and write its block; returns its exit code and duration."""
+    log.write()
+    log.write(f"{label} {title}")
+    log.write(f"  开始  {datetime.now():%H:%M:%S}")
+    try:
+        code, elapsed, output = _run_task(command, extra)
+    except KeyboardInterrupt:
+        log.write("  结果  用户中断")
+        raise
+    status = "完成" if code == 0 else f"失败（退出码 {code}）"
+    log.write(f"  结束  {datetime.now():%H:%M:%S}")
+    log.write(f"  用时  {elapsed:.1f}s")
+    log.write(f"  结果  {status}")
+    if output:
+        log.write(RULE)
+        for line in output.splitlines():
+            log.write(f"      {line}" if line.strip() else "")
+        log.write(RULE)
+    return code, elapsed
 
 
 if __name__ == "__main__":
