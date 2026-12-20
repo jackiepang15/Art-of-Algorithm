@@ -40,9 +40,6 @@ from typing import Sequence
 APP_ID = "com.alipay.iphoneclient"
 LEASE_RETRIES = 6
 LEASE_RETRY_DELAY = 3
-# A launch without --restart answers in seconds, so the direct probe gives the
-# page only this long before the full batch takes over.
-DIRECT_TIMEOUT = 4
 
 # Standing orders: phonedriver taps one of these when it interrupts an action
 # (a splash ad, a first screen, a system alert), so dismissing one costs no
@@ -64,12 +61,10 @@ class Flow:
     key: str
     title: str
     app_id: str
-    # The whole navigation plus the check-in tap runs as one phonedriver
-    # process, without a read between the steps.
-    batch: tuple[str, ...]
-    # When Alipay is left on its membership page, a launch without --restart
-    # reopens that page, so these steps tap it without any navigation.
-    direct: tuple[str, ...] = ()
+    # Each step runs as its own phonedriver process: a "wait" only succeeds on
+    # the page that really shows the text, and the next tap happens only after
+    # that, so no step can report success from a page the flow never reached.
+    steps: tuple[str, ...]
 
 
 FLOW = Flow(
@@ -78,7 +73,7 @@ FLOW = Flow(
     app_id=APP_ID,
     # The shell follows the app language (English here) while the membership
     # pages inside its webviews stay Chinese, so both appear below.
-    batch=(
+    steps=(
         "wait Me",
         "tap Me",
         "wait Membership",
@@ -86,7 +81,6 @@ FLOW = Flow(
         "wait 签到",
         "tap 244,284",
     ),
-    direct=("wait 签到领积分", "tap 244,284"),
 )
 
 
@@ -245,29 +239,17 @@ class PhoneDriver:
         )
         print(f"    释放残留会话：{session}")
 
-    def direct_checkin(self, flow: Flow) -> tuple[bool, str]:
-        """Tap the check-in control on the page the app was left on.
+    def launch(self, app_id: str) -> None:
+        """Start the app from its first screen."""
+        self._run(("launch", app_id, "--restart"))
 
-        A launch without --restart keeps that page, so a check-in that is
-        already open costs one read and one tap instead of a navigation.
+    def run_step(self, step: str) -> tuple[bool, str]:
+        """Run one configured step as its own phonedriver process.
+
+        A step is a single batch instruction such as ``wait X`` or ``tap X``;
+        keeping it separate means its result is real before the next one runs.
         """
-        result = self._run(
-            ("batch", f"launch {flow.app_id}", *flow.direct),
-            check=False,
-            timeout=DIRECT_TIMEOUT,
-        )
-        return result.returncode == 0, _result_output(result)
-
-    def batch_navigate(self, flow: Flow) -> tuple[bool, str]:
-        """Run launch plus the flow's own batch as one process.
-
-        One process skips the start-up and the settle wait that separate
-        commands each pay, and phonedriver prints the screen it ended on: the
-        caller reads that screen for the result instead of paying for another
-        snapshot.
-        """
-        steps = (f"launch {flow.app_id} --restart", *flow.batch)
-        result = self._run(("batch", *steps), check=False)
+        result = self._run(("batch", step), check=False)
         return result.returncode == 0, _result_output(result)
 
     def failure_diagnostics(self, flow_key: str) -> str:
@@ -290,6 +272,16 @@ class PhoneDriver:
             messages.append(f"截图失败：{_result_output(screenshot_result)}")
         return "\n".join(messages)
 
+    def run_batch(self, flow: Flow) -> tuple[bool, str]:
+        """Run the flow's steps as one phonedriver process.
+
+        The steps are the same ones the step mode runs, waits included, so a
+        page that never shows still fails the batch at that wait. One process
+        only saves the start-up each separate command pays.
+        """
+        result = self._run(("batch", *flow.steps), check=False)
+        return result.returncode == 0, _result_output(result)
+
     def close(self) -> None:
         try:
             self._run(("release",), check=False)
@@ -297,30 +289,38 @@ class PhoneDriver:
             pass
 
 
-def run_flow(driver: PhoneDriver, flow: Flow) -> str:
-    """Tap the check-in control; a completed tap is a completed check-in.
+def run_flow(driver: PhoneDriver, flow: Flow, *, step_mode: bool = False) -> str:
+    """Launch the app, then run the flow's steps.
 
-    The page is never read again to confirm: the tap is the check-in, and a
-    missing control is a failure, so nothing is retried or navigated twice.
+    By default the steps run as one phonedriver batch, which is faster; with
+    step_mode each step is its own process, which tells exactly where a flow
+    stopped. Either way a failed wait fails the task, so the screen is never
+    reported as checked in unless its check-in control really was reached.
     """
     print(f"\n[{flow.key}] {flow.title}")
-    if flow.direct:
-        ok, output = driver.direct_checkin(flow)
-        if ok:
-            print("    极速路径：直接点击签到")
-            return "签到成功（已点击签到）"
-    ok, output = driver.batch_navigate(flow)
-    if ok:
-        print("    快速路径：batch 一次完成导航与签到")
-        return "签到成功（已点击签到）"
-    raise CheckinError(f"未找到签到入口：{output.splitlines()[:1]}")
+    driver.launch(flow.app_id)
+    if step_mode:
+        for step in flow.steps:
+            ok, output = driver.run_step(step)
+            if not ok:
+                first = output.splitlines()[:1]
+                raise CheckinError(f"步骤失败（{step}）：{first}")
+            print(f"    步骤：{step}")
+    else:
+        ok, output = driver.run_batch(flow)
+        if not ok:
+            first = output.splitlines()[:1]
+            raise CheckinError(f"batch 中断：{first}")
+        for step in flow.steps:
+            print(f"    步骤：{step}")
+    return "签到成功（已点击签到）"
 
 
 def print_dry_run(flows: Sequence[Flow]) -> None:
     for index, flow in enumerate(flows, 1):
         print(f"{index}. {flow.title}")
         print(f"   启动：{flow.app_id} --restart")
-        for step in flow.batch:
+        for step in flow.steps:
             print(f"   步骤：{step}")
 
 
@@ -340,6 +340,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--timeout", type=float, default=15, help="每步查找/等待秒数，默认 15"
     )
     parser.add_argument("--dry-run", action="store_true", help="只打印流程，不操作手机")
+    parser.add_argument(
+        "--step",
+        action="store_true",
+        help="逐步执行每一步（调试用，比默认的 batch 慢）",
+    )
     parser.add_argument("--verbose", action="store_true", help="打印 phonedriver 命令及输出")
     parser.add_argument("--log-dir", type=Path, help="日志目录，默认脚本目录下的 logs")
     parser.add_argument("--no-log", action="store_true", help="不写日志文件")
@@ -359,7 +364,7 @@ def _execute(args: argparse.Namespace, flows: Sequence[Flow]) -> int:
         for flow in flows:
             started = time.monotonic()
             try:
-                results[flow.key] = run_flow(driver, flow)
+                results[flow.key] = run_flow(driver, flow, step_mode=args.step)
                 print(f"    结果：{results[flow.key]}")
             except CheckinError as exc:
                 failed += 1
