@@ -52,6 +52,8 @@ EXPECT_ORDERS = (
     'dismiss:"Skip"',
     'dismiss:"关闭"',
     'dismiss:"我知道了"',
+    'dismiss:"Reject"',
+    'dismiss:"不允许"',
     'dismiss:"Next"',
     'dismiss:"Cancel"',
     'dismiss:"Enter WeChat"',
@@ -65,6 +67,9 @@ _LEASE_HOLDER_RE = re.compile(r"leased by session (\S+)")
 LOGIN_PAGE_MARKER = "欢迎来到飞猪"
 LOGIN_ALIPAY_POINT = (112, 691)
 LOGIN_TERMS_LABEL = "同意"
+# Taobao asks to read and accept its terms before Alipay is allowed; the dialog
+# offers "不同意" and "同意并登录", so the exact longer label is tapped.
+TAOBAO_LOGIN_TERMS = "同意并登录"
 LOGIN_APPROVE_LABEL = "Agree"
 
 
@@ -77,6 +82,9 @@ class Flow:
     # the page that really shows the text, and the next tap happens only after
     # that, so no step can report success from a page the flow never reached.
     steps: tuple[str, ...]
+    # Apps that open with a splash ad: its skip control is tapped right after
+    # the launch, so the ad does not have to finish before the first step.
+    skip_ad: bool = False
 
 
 FLOWS = {
@@ -94,6 +102,7 @@ FLOWS = {
             "wait 签到",
             "tap 197,176",
         ),
+        skip_ad=True,
     ),
     "alipay": Flow(
         key="alipay",
@@ -121,9 +130,8 @@ FLOWS = {
         steps=(
             "wait 飞猪",
             "tap 飞猪",
-            "wait 里程",
+            "wait 里程签到",
             "tap 350,270",
-            "wait 我的里程",
             "wait 签到",
             "tap 196,290",
         ),
@@ -140,8 +148,10 @@ FLOWS = {
         steps=(
             "swipe down --distance 0.7",
             "wait 飞猪",
-            "tap 飞猪",
+            'tap "飞猪,"',
+            "wait 我的",
             "tap 354,804",
+            "wait 我的里程",
             "tap 169,305",
             "scroll up --max 3",
             "wait 签到",
@@ -313,20 +323,34 @@ class PhoneDriver:
         """Start the app from its first screen."""
         self._run(("launch", app_id, "--restart"))
 
-    def login_with_alipay(self) -> bool:
-        """Sign in through Alipay when the app shows its sign-in page.
+    def handle_entry(self, flow: Flow) -> None:
+        """Clear a splash ad and sign in, using one tree read.
 
-        One tree read decides whether the page is there, so a signed-in app
-        pays nothing more than that read.
+        Both checks look at the same screen, so a signed-in app that opens
+        without an ad pays a single read before its first step.
         """
         screen = self.snapshot()
+        if flow.skip_ad and "跳过广告" in screen:
+            self._run(("tap", "跳过广告"), check=False)
+            print("    跳过开屏广告")
+            screen = self.snapshot()
+        self._login_with_alipay(screen)
+
+    def _login_with_alipay(self, screen: str) -> bool:
+        """Sign in through Alipay when the given screen is the sign-in page."""
         if "支付宝登录" in screen:
-            # Taobao's sign-in page names the option outright.
+            # Taobao's sign-in page names the option outright; tapping it opens
+            # the terms dialog, and accepting there opens Alipay's approval.
             print("    检测到登录页：选择支付宝登录")
             self._run(("batch", "tap 支付宝登录"), check=False)
             self._run(
+                ("batch", f'wait "{TAOBAO_LOGIN_TERMS}"', f'tap "{TAOBAO_LOGIN_TERMS}"'),
+                check=False,
+            )
+            self._run(
                 ("batch", f"wait {LOGIN_APPROVE_LABEL}", f"tap {LOGIN_APPROVE_LABEL}"),
                 check=False,
+                timeout=6,
             )
             time.sleep(2)
             return True
@@ -399,7 +423,7 @@ def run_flow(driver: PhoneDriver, flow: Flow, *, step_mode: bool = False) -> str
     """
     print(f"\n[{flow.key}] {flow.title}")
     driver.launch(flow.app_id)
-    driver.login_with_alipay()
+    driver.handle_entry(flow)
     if step_mode:
         for step in flow.steps:
             ok, output = driver.run_step(step)
