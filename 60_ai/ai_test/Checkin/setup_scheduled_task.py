@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Register the daily Fliggy check-in as a Windows Scheduled Task.
+"""Register the daily check-in run as a Windows Scheduled Task.
+
+The task starts ``daily_checkin.py``, which runs the five check-ins in order:
+the Alipay membership check-in first, then the four Fliggy endpoints.
 
 Equivalent to the former setup_scheduled_task.ps1, but implemented with the
 native ``schtasks`` command so no PowerShell is required. Re-running the script
@@ -30,7 +33,7 @@ from typing import Sequence
 
 TASK_NS = "http://schemas.microsoft.com/windows/2004/02/mit/task"
 DEFAULT_TASK_NAME = "FliggyDailyCheckin"
-SCRIPT_NAME = "fliggy_checkin.py"
+SCRIPT_NAME = "daily_checkin.py"
 
 # Common install locations probed when python is only a WindowsApps alias.
 PYTHON_CANDIDATES = (
@@ -114,7 +117,7 @@ def build_task_xml(python: Path, script: Path, workdir: Path, start_time: str) -
     info = ET.SubElement(root, tag("RegistrationInfo"))
     ET.SubElement(
         info, tag("Description")
-    ).text = "Daily Fliggy four-endpoint check-in via phonedriver."
+    ).text = "Daily check-in run: Alipay membership, then Fliggy four endpoints."
 
     triggers = ET.SubElement(root, tag("Triggers"))
     calendar = ET.SubElement(triggers, tag("CalendarTrigger"))
@@ -215,7 +218,7 @@ def print_summary(task_name: str) -> None:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Register the Fliggy daily check-in as a Windows Scheduled Task.",
+        description="Register the daily check-in run as a Windows Scheduled Task.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "Examples:\n"
