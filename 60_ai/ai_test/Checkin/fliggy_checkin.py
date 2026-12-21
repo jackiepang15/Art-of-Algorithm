@@ -13,8 +13,9 @@ Examples:
     python fliggy_checkin.py --device 00008140-001405293A02801C
 
 Each endpoint is an independent batch of phonedriver steps: the navigation and
-the check-in tap run as one process, and the tap is the check-in, so no page is
-read again to confirm it. A missing control is reported as a failure.
+the check-in tap run as one process. A tap alone proves nothing, because a popup
+over the user's page takes it, so each flow waits for the signed state the page
+shows afterwards and only then counts as checked in.
 
 A Windows Scheduled Task that runs this script daily at 00:00 can be created with
 ``setup_scheduled_task.py`` in the same directory.
@@ -74,6 +75,13 @@ TAOBAO_LOGIN_TERMS = "同意并登录"
 TAOBAO_LOGIN_TICK = "未选定，复选框"
 TAOBAO_LOGIN_LABELS = ("支付宝快捷登录", "支付宝登录")
 LOGIN_APPROVE_LABEL = "Agree"
+# The sign-in page of the app puts an unticked agreement beside the Alipay
+# option, and the option only answers once it is ticked.
+FLIGGY_LOGIN_TICK = "checkbox normal"
+# The page shows this once the day's check-in is done, so a flow only counts as
+# checked in when it appears: a popup that covered the check-in control takes
+# the tap, and the tap's own exit code cannot say that it landed.
+CHECKED_IN_LABEL = "明日签到"
 # A campaign ad can open over the page and take the taps meant for it. Its close
 # control is the only labelled way out, so a flow that stopped while one was up
 # is closed and continued instead of failing.
@@ -109,6 +117,7 @@ FLOWS = {
             "tap 我的里程",
             "wait 签到",
             "tap 197,176",
+            f"wait {CHECKED_IN_LABEL}",
         ),
         skip_ad=True,
     ),
@@ -125,6 +134,7 @@ FLOWS = {
             "tap 我的里程",
             "wait 签到",
             "tap 298,225",
+            f"wait {CHECKED_IN_LABEL}",
         ),
     ),
     "taobao": Flow(
@@ -142,6 +152,7 @@ FLOWS = {
             "tap 350,270",
             "wait 签到",
             "tap 196,290",
+            f"wait {CHECKED_IN_LABEL}",
         ),
     ),
     "wechat": Flow(
@@ -164,6 +175,7 @@ FLOWS = {
             "scroll up --max 3",
             "wait 签到",
             "tap 196,168",
+            f"wait {CHECKED_IN_LABEL}",
         ),
     ),
 }
@@ -367,19 +379,39 @@ class PhoneDriver:
                 timeout=6,
             )
             time.sleep(2)
+            self._leave_alipay()
             return True
         if LOGIN_PAGE_MARKER not in screen:
             return False
         print(f"    检测到登录页：选择{LOGIN_ALIPAY_POINT}处的支付宝登录")
+        if FLIGGY_LOGIN_TICK in screen:
+            # The option only answers once the agreement beside it is ticked.
+            self._run(("batch", f'tap "{FLIGGY_LOGIN_TICK}"'), check=False)
         x, y = LOGIN_ALIPAY_POINT
         self._run(("batch", f"tap {x},{y}"), check=False)
-        self._run(("batch", f"wait {LOGIN_TERMS_LABEL}", f"tap {LOGIN_TERMS_LABEL}"), check=False)
+        self._run(
+            ("batch", f"wait {LOGIN_TERMS_LABEL}", f"tap {LOGIN_TERMS_LABEL}"),
+            check=False,
+            timeout=6,
+        )
         self._run(
             ("batch", f"wait {LOGIN_APPROVE_LABEL}", f"tap {LOGIN_APPROVE_LABEL}"),
             check=False,
+            timeout=6,
         )
         time.sleep(2)
+        self._leave_alipay()
         return True
+
+    def _leave_alipay(self) -> None:
+        """Come back to the app the flow drives after approving in Alipay.
+
+        Approving leaves Alipay on its own copy of the page the app opens, and
+        the flow's steps would then run there instead of in the app.
+        """
+        if "com.alipay" in self.snapshot():
+            self._run(("batch", "press back"), check=False)
+            time.sleep(1)
 
     def run_step(self, step: str) -> tuple[bool, str]:
         """Run one configured step as its own phonedriver process.
