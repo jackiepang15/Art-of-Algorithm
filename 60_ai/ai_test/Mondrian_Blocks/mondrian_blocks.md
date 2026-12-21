@@ -1,10 +1,10 @@
 # Mondrian Blocks
 
-![alt text](<./images/Mondrian_Blocks/Mondrian Blocks - Challenges in Purple 88.jpg>)
+![alt text](<./Data/Mondrian Blocks - Challenges in Purple 88.jpg>)
 
-![alt text](<./images/Mondrian_Blocks/Mondrian Blocks - Challenges in Purple 87.jpg>)
+![alt text](<./Data/Mondrian Blocks - Challenges in Purple 87.jpg>)
 
-![alt text](<./images/Mondrian_Blocks/Mondrian Blocks - Challenges in Purple 86.jpg>)
+![alt text](<./Data/Mondrian Blocks - Challenges in Purple 86.jpg>)
 
 ​Mondrian Blocks 挑战。蓝色块是 4x3；白色块是 5x2、4x2 和 3x2；红色块是 3x3、2x2；黄色块是 5x1、4x1；总面积是 58。棋盘大小是 8x8。看这个图，障碍物如图所示。反复检查障碍物位置是否识别正确。先告诉我障碍物在哪儿，再告诉我具体的思路和解法，最后告诉我最核心的技巧。
 
