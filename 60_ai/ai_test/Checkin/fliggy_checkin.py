@@ -34,7 +34,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Sequence
@@ -67,10 +67,18 @@ _LEASE_HOLDER_RE = re.compile(r"leased by session (\S+)")
 LOGIN_PAGE_MARKER = "欢迎来到飞猪"
 LOGIN_ALIPAY_POINT = (112, 691)
 LOGIN_TERMS_LABEL = "同意"
-# Taobao asks to read and accept its terms before Alipay is allowed; the dialog
-# offers "不同意" and "同意并登录", so the exact longer label is tapped.
+# Taobao asks to read and accept its terms before Alipay is allowed: the ticket
+# next to them starts unchecked, and the dialog offers "不同意" and "同意并登录",
+# so the exact longer label is tapped. The Alipay option is named either way.
 TAOBAO_LOGIN_TERMS = "同意并登录"
+TAOBAO_LOGIN_TICK = "未选定，复选框"
+TAOBAO_LOGIN_LABELS = ("支付宝快捷登录", "支付宝登录")
 LOGIN_APPROVE_LABEL = "Agree"
+# A campaign ad can open over the page and take the taps meant for it. Its close
+# control is the only labelled way out, so a flow that stopped while one was up
+# is closed and continued instead of failing.
+BLOCKER_CLOSE_LABEL = "关闭按钮"
+_STEP_FAILED_RE = re.compile(r"step (\d+) of \d+ failed")
 
 
 @dataclass(frozen=True)
@@ -338,14 +346,20 @@ class PhoneDriver:
 
     def _login_with_alipay(self, screen: str) -> bool:
         """Sign in through Alipay when the given screen is the sign-in page."""
-        if "支付宝登录" in screen:
-            # Taobao's sign-in page names the option outright; tapping it opens
-            # the terms dialog, and accepting there opens Alipay's approval.
+        label = next((name for name in TAOBAO_LOGIN_LABELS if name in screen), None)
+        if label:
+            # Taobao's sign-in page names the option outright; the terms ticket
+            # beside it starts unchecked, and tapping the option opens Alipay's
+            # approval. The terms dialog of the other variant is waited for
+            # briefly, so a variant that never shows it costs a few seconds.
             print("    检测到登录页：选择支付宝登录")
-            self._run(("batch", "tap 支付宝登录"), check=False)
+            if TAOBAO_LOGIN_TICK in screen:
+                self._run(("batch", f"tap {TAOBAO_LOGIN_TICK}"), check=False)
+            self._run(("batch", f'tap "{label}"'), check=False)
             self._run(
                 ("batch", f'wait "{TAOBAO_LOGIN_TERMS}"', f'tap "{TAOBAO_LOGIN_TERMS}"'),
                 check=False,
+                timeout=6,
             )
             self._run(
                 ("batch", f"wait {LOGIN_APPROVE_LABEL}", f"tap {LOGIN_APPROVE_LABEL}"),
@@ -375,6 +389,20 @@ class PhoneDriver:
         """
         result = self._run(("batch", step), check=False)
         return result.returncode == 0, _result_output(result)
+
+    def dismiss_blocker(self) -> bool:
+        """Close a campaign ad that opened over the page.
+
+        The ad takes the taps meant for the page under it, so a flow that
+        stopped while one was up is closed and continued instead of failed. One
+        read says whether one is there; a page without it costs only that read.
+        """
+        screen = self.snapshot()
+        if BLOCKER_CLOSE_LABEL not in screen:
+            return False
+        self._run(("batch", f'tap "{BLOCKER_CLOSE_LABEL}"'), check=False)
+        print("    关闭遮挡广告")
+        return True
 
     def failure_diagnostics(self, flow_key: str) -> str:
         directory = Path(tempfile.gettempdir()) / "fliggy_checkin"
@@ -433,6 +461,13 @@ def run_flow(driver: PhoneDriver, flow: Flow, *, step_mode: bool = False) -> str
             print(f"    步骤：{step}")
     else:
         ok, output = driver.run_batch(flow)
+        if not ok and driver.dismiss_blocker():
+            # The ad swallowed the taps up to the step it stopped at: the steps
+            # from that one run again on the page the ad was covering.
+            failed = _STEP_FAILED_RE.search(output)
+            if failed:
+                rest = replace(flow, steps=flow.steps[int(failed.group(1)) - 1 :])
+                ok, output = driver.run_batch(rest)
         if not ok:
             first = output.splitlines()[:1]
             raise CheckinError(f"batch 中断：{first}")
