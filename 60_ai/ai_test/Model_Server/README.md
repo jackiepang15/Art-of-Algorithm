@@ -2,7 +2,7 @@
 
 ## Qwen 4 — Seppia 模型服务启动经验
 
-本目录用 `start_seppia.py` 启动 Seppia 的 `Qwen4-35B-A3B-UD-IQ4_XS` 服务，并**沿用 Strata 的端口、API Key 与模型名**，使 VS Code 等已有 OpenAI 兼容客户端无需改动即可从 Strata 切换到 Seppia。开机自启采用 **Windows 任务计划程序（At log on）**，不使用 VBS / 启动文件夹。
+本目录用 `seppia_service.py` 启停 Seppia 的 `Qwen4-35B-A3B-UD-IQ4_XS` 服务，并**沿用 Strata 的端口、API Key 与模型名**，使 VS Code 等已有 OpenAI 兼容客户端无需改动即可从 Strata 切换到 Seppia。开机自启采用 **Windows 任务计划程序（At log on）**，不使用 VBS / 启动文件夹。
 
 ---
 
@@ -10,10 +10,10 @@
 
 | 文件 | 作用 |
 | --- | --- |
-| `start_seppia.py` | 启动器（纯标准库，英文注释）；解析配置与 CLI 参数，拉起 `seppia.exe serve`，并转发 stdout/stderr |
+| `seppia_service.py` | **服务控制脚本**（纯标准库，英文注释）：`start`（默认）/ `stop` / `restart` / `status`；解析配置与 CLI 参数，拉起或关停 `seppia.exe serve` |
 | `config.json` | 默认参数覆盖文件；`port` / `api_key` / `model_id` 为 `null` 表示运行时从 Strata 读取 |
-| `logs/seppia_server.log` | **唯一固定日志文件**，每次启动追加、不截断；含会话分隔头、生效的 CLI 覆盖、Seppia 自身输出 |
-| `logs/seppia_server.lock` | 记录当前启动器 PID，防止重复启动（进程退出后自动删除） |
+| `logs/seppia_server.log` | **唯一固定日志文件**，每次启停追加、不截断；含会话分隔头、生效的 CLI 覆盖、Seppia 自身输出 |
+| `logs/seppia_server.lock` | 记录当前启动器 PID，防止重复启动（`stop` 后自动清理） |
 
 服务地址：`http://127.0.0.1:7831/v1`（`/v1/models`、`/v1/chat/completions`、`/metrics`、`/` 内置 Chat UI）。
 
@@ -36,17 +36,35 @@
 ### 3. 脚本用法与 tok/s 关键参数
 
 ```powershell
-# 默认启动（读取 config.json + Strata 配置）
-python "D:\Jackie\Art\Art-of-Algorithm\60_ai\ai_test\Model_Server\start_seppia.py"
+$S = "D:\Jackie\Art\Art-of-Algorithm\60_ai\ai_test\Model_Server\seppia_service.py"
 
-# 显式指定吞吐参数
-python start_seppia.py --draft-tokens 3 --vram-reserve off --lm-head-q6 --prefill-chunk 512 --ple-io mmap
+# 启动（默认动作，读取 config.json + Strata 配置）
+python $S
+python $S start
 
-# 只打印最终命令（API Key 脱敏），不启动服务，用于调参核对
-python start_seppia.py --dry-run --draft-tokens 2 --ple-io ram
+# 关停 / 重启 / 查看状态（status 退出码 0=运行中，3=已停止）
+python $S stop
+python $S restart
+python $S status
+python $S --stop          # 等价的 flag 写法
 
-python start_seppia.py --help
+# 显式指定吞吐参数启动
+python $S start --draft-tokens 3 --vram-reserve off --lm-head-q6 --prefill-chunk 512 --ple-io mmap
+
+# 只打印最终命令或关停目标，不实际执行
+python $S start --dry-run
+python $S stop --dry-run
+python $S --help
 ```
+
+**关停说明**：`stop` 只匹配本服务端口（`--port 7831`）或模型路径的 `seppia.exe`，以及本目录的 `seppia_service.py` 启动器进程；先尝试温和终止，6 秒内端口未释放再强制结束，并清理锁文件。它不会误杀其他 Seppia 实例。若要阻止下次登录自动拉起，另需在管理员终端执行 `Disable-ScheduledTask -TaskName "Seppia Model Server"`（或 `schtasks /Change /TN "Seppia Model Server" /DISABLE`）。
+
+> **⚠️ 当前计划任务待改指（2026-12-30）**：`start_seppia.py` 兼容封装已删除，但既有任务 `\Seppia Model Server` 的 Action 因 UAC 限制（`Set-ScheduledTask` 返回 `Access is denied`）仍指向该已删除文件，**下次登录将无法自动启动**。请在**管理员终端**执行下面一行改指后再验证：
+>
+> ```powershell
+> Set-ScheduledTask -TaskName "Seppia Model Server" -Action (New-ScheduledTaskAction -Execute 'D:\Portable\Python\Python310\pythonw.exe' -Argument '"D:\Jackie\Art\Art-of-Algorithm\60_ai\ai_test\Model_Server\seppia_service.py"')
+> (Get-ScheduledTask -TaskName 'Seppia Model Server').Actions | Select-Object Execute,Arguments
+> ```
 
 **吞吐/显存关键 args**（均由 18 轮实测收敛得出）：
 
@@ -106,7 +124,7 @@ python start_seppia.py --help
 **方案 A — CMD 一行创建（推荐）**
 
 ```cmd
-schtasks /Create /TN "Seppia Model Server" /TR "\"D:\Portable\Python\Python310\pythonw.exe\" \"D:\Jackie\Art\Art-of-Algorithm\60_ai\ai_test\Model_Server\start_seppia.py\"" /SC ONLOGON /RL LIMITED /F
+schtasks /Create /TN "Seppia Model Server" /TR "\"D:\Portable\Python\Python310\pythonw.exe\" \"D:\Jackie\Art\Art-of-Algorithm\60_ai\ai_test\Model_Server\seppia_service.py\"" /SC ONLOGON /RL LIMITED /F
 ```
 
 `pythonw.exe` 无控制台窗口；`/F` 表示同名任务已存在则覆盖。
@@ -114,7 +132,7 @@ schtasks /Create /TN "Seppia Model Server" /TR "\"D:\Portable\Python\Python310\p
 **方案 B — PowerShell（参数更清晰，可设无限运行时长）**
 
 ```powershell
-$action = New-ScheduledTaskAction -Execute 'D:\Portable\Python\Python310\pythonw.exe' -Argument '"D:\Jackie\Art\Art-of-Algorithm\60_ai\ai_test\Model_Server\start_seppia.py"'
+$action = New-ScheduledTaskAction -Execute 'D:\Portable\Python\Python310\pythonw.exe' -Argument '"D:\Jackie\Art\Art-of-Algorithm\60_ai\ai_test\Model_Server\seppia_service.py"'
 $trigger = New-ScheduledTaskTrigger -AtLogOn
 $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Seconds 0) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew
 $principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType Interactive -RunLevel Limited
@@ -128,7 +146,7 @@ Register-ScheduledTask -TaskName 'Seppia Model Server' -Action $action -Trigger 
 `Win+R` → `taskschd.msc` → 右侧「创建任务」：
 - 常规：名称 `Seppia Model Server`，勾选「只在用户登录时运行」，不勾「以最高权限运行」
 - 触发器 → 新建 → 开始任务：`登录时`
-- 操作 → 新建 → 程序：`D:\Portable\Python\Python310\pythonw.exe`；参数：`"D:\Jackie\Art\Art-of-Algorithm\60_ai\ai_test\Model_Server\start_seppia.py"`
+- 操作 → 新建 → 程序：`D:\Portable\Python\Python310\pythonw.exe`；参数：`"D:\Jackie\Art\Art-of-Algorithm\60_ai\ai_test\Model_Server\seppia_service.py"`
 - 设置：取消勾选「如果任务运行时间超过以下时间，则停止任务」；「如果任务已经在运行」选「不启动新实例」
 
 **任务运维命令**（在普通 CMD/PowerShell 中执行）：
@@ -162,7 +180,7 @@ Security Center -> Command Security -> Program Blacklist.
 
 **2026-12-30 实测进展**：移除 `schtasks.exe` 黑名单并关闭沙箱后，`schtasks.exe` 能正常启动，但创建任务仍报 `ERROR: Access is denied`；`Register-ScheduledTask`（含显式解除沙箱）也报 `HRESULT 0x80070005`。此时已排除 WorkBuddy 拦截，根因是 **Windows UAC 提权要求**：当前账号属于 `BUILTIN\Administrators`，但代理进程运行在过滤后的标准令牌（`Group used for deny only` / Medium Mandatory Level），Task Scheduler 对管理员组成员的未提权令牌拒绝在根任务目录创建任务。
 
-**最终结果（已生效）**：用户在 WorkBuddy 之外的管理员终端创建了任务 `\Seppia Model Server`，`Get-ScheduledTask` 验证为 `State=Ready`、`MSFT_TaskLogonTrigger`（AtLogOn）、`Execute=D:\Portable\Python\Python310\pythonw.exe`、`Arguments="<本目录>\start_seppia.py"`、`ExecutionTimeLimit=PT0S`（不限时长）、`MultipleInstances=IgnoreNew`。执行 `schtasks /Run /TN "Seppia Model Server"` 返回 `SUCCESS`，启动器日志显示 `Another launcher is already running ... exiting`，证明单实例锁生效且不干扰已运行的 7831 服务；下次登录会自动拉起（读取当前 `config.json`，即 `--ctx 32768`）。
+**最终结果（已生效）**：用户在 WorkBuddy 之外的管理员终端创建了任务 `\Seppia Model Server`，`Get-ScheduledTask` 验证为 `State=Ready`、`MSFT_TaskLogonTrigger`（AtLogOn）、`Execute=D:\Portable\Python\Python310\pythonw.exe`、`ExecutionTimeLimit=PT0S`（不限时长）、`MultipleInstances=IgnoreNew`。执行 `schtasks /Run /TN "Seppia Model Server"` 返回 `SUCCESS`，启动器日志显示 `Another launcher is already running ... exiting`，证明单实例锁生效且不干扰已运行的 7831 服务。**注意**：兼容封装 `start_seppia.py` 删除后，旧任务的 Arguments 仍指向该已删除文件，需按第 3 节的提示在管理员终端改指 `seppia_service.py` 才能恢复登录自启；当前服务本身读取 `config.json`（1M 上下文），运行正常。
 
 ---
 
@@ -175,7 +193,7 @@ Security Center -> Command Security -> Program Blacklist.
 - 若日志出现 `Seppia exited with code 3221225786`（`0xC000013A`，STATUS_CONTROL_C_EXIT）或启动器所在后台任务报 `exit code 127`，说明启动它的临时控制台/终端会话被关闭并向进程组发了 Ctrl+C，不是模型或配置故障；任务计划程序以无控制台的 `pythonw.exe` 启动可避免这种情况（此时锁文件会自动清理，`schtasks /Run` 或下次登录可重新拉起）。
 - 冷启动（重启电脑后首次）若用 `--ple-io mmap`，11.5 GB PLE 表会通过 page fault 推迟到首次推理，首请求 TTFT 可能变长；追求首请求稳定可改用 `--ple-io ram`（加载多约 50 s）。
 - 加载慢的历史原因：模型此前放在 E 盘 USB 外置 SSD，但链路实际只跑 ~37–42 MB/s（USB 2.0 速率），32 GB 读取耗时 1047 s；移至内置 SSD `D:\Jackie\Models\...` 后降到 31–140 s。--ple-io mmap 再省约 50 s。
-- **`context_length_exceeded` / 客户端 502 报错**：`/v1/models` 的 `max_model_len = ctx - 240`。旧默认 `--ctx 8192` 只给 7952 token，客户端一次发送 18943 token 时返回 `400 prompt has 18943 tokens, which exceeds the model's maximum context length of 7952 tokens`，客户端重试 5 次后包装成 502。已把 `config.json` 与 `start_seppia.py` 默认改成 `--ctx 32768`（`max_model_len=32528`）；实测 `--ctx 16384 / 24576 / 32768` 均能在 12 GB 卡上启动，常驻层 13–14/40（8192 时为 14/40，32768 下启动器实测 13/40；KV 通过 CUDA VMM 按需增长，初始 512/2048 pages），18,333 prompt token 的请求在 32768 下返回 HTTP 200、无 OOM（但长 prompt 预填充会明显变慢，且 `--kv-resident` 不能与 `seal2` 组合）。若客户端仍报超限，检查是否连着旧的 8192 实例，或调小客户端上下文/开启新会话。
+- **`context_length_exceeded` / 客户端 502 报错**：`/v1/models` 的 `max_model_len = ctx - 240`。旧默认 `--ctx 8192` 只给 7952 token，客户端一次发送 18943 token 时返回 `400 prompt has 18943 tokens, which exceeds the model's maximum context length of 7952 tokens`，客户端重试 5 次后包装成 502。当时已把默认上下文提到 `--ctx 32768`（`max_model_len=32528`）；实测 `--ctx 16384 / 24576 / 32768` 均能在 12 GB 卡上启动，常驻层 13–14/40（8192 时为 14/40，32768 下启动器实测 13/40；KV 通过 CUDA VMM 按需增长，初始 512/2048 pages），18,333 prompt token 的请求在 32768 下返回 HTTP 200、无 OOM（但长 prompt 预填充会明显变慢，且 `--kv-resident` 不能与 `seal2` 组合）。若客户端仍报超限，检查是否连着旧的 8192 实例，或调小客户端上下文/开启新会话。
 
 ---
 
