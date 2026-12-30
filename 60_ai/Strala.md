@@ -193,3 +193,12 @@ $i = Get-ChildItem "$env:USERPROFILE\.strata\data\native-instances\*.json" | Sor
 $j = Get-Content $i.FullName -Raw | ConvertFrom-Json
 "http://127.0.0.1:$($j.port)/v1   $($j.api_key)"
 ```
+
+## 10. UD-IQ4_XS / 1M 上下文 / 保留 vision 下的 Strata 再优化与引擎对比（2026-12-30/31）
+
+对象变为 `%LOCALAPPDATA%\Strata\install\strata-qwen4-35b-a3b-ud-iq4_xs.json`（引擎 `0.1.97-windows-x86_64-cuda-cuda13/strata.exe`，`--max-context 1048576 --kv int8 --vision --spec 2 --kv-resident 16384`；无 MTP 权重文件，`drafter=lookup`）。用 6 条固定中英提示 ×2 轮、`temperature=0`、`enable_thinking=false`、`max_tokens=256`，取引擎日志纯 decode tok/s，ABBA 配对收敛：
+
+- **最终采纳**：`user_args`/`args` 的 `--vram-reserve-mib` 由 `512` 改为 **`128`**，并在 `env` 增加 **`STRATA_ADAPT_LAG=0`、`STRATA_ADAPT_FETCH=0`**；ABBA 均值 **66.62 vs 同期基线 64.55 tok/s（+3.2%）**。周边 `vram 0/256` 与其差 <1.5%，判定收敛。
+- 机制：`512` 档运行时仅剩 ~636–663 MiB 空闲显存，低于 WDDM 960 MiB 安全线触发分页（PCIe 12.2→11.6 GB/s、过 PCIe 专家读取 0.5%→1.8%）；`128` 档反而保有 ~876–933 MiB 空闲显存，关闭 ADAPT 预取再省开销。代价：`STRATA_ADAPT_FETCH=0` 不再逐 bit 一致（与本文 §3 的 `STRATA_ROUTE_PRIOR/TAIL_SKIP` 同属轻微改变输出的提速开关）。备份：`strata-qwen4-35b-a3b-ud-iq4_xs.json.opt-backup-20261230-ud`。
+- **旧 Compact 的提速开关在新引擎上无效**：`STRATA_ROUTE_PRIOR=1.5` 52.47、`STRATA_ROUTE_TAIL_SKIP=7` 53.82、两者 53.81，均低于基线；`--spec 3` 52.06、`--lookup-max-t 0` 53.51、`STRATA_KQP_PARALLEL=0` 52.11、`--prefill 2048` 53.26 也均为负收益。
+- **同数据双引擎对比**：Seppia（`--vision dynamic --moe-host-budget 16gb` 等 1M 最优档）3 次均值 **64.31 tok/s**（63.80 / 65.20 / 63.92，加载 28–101 s），优化后 Strata 3 次均值 **55.22 tok/s**（54.66 / 56.27 / 54.74，加载 142–174 s），**Seppia 快约 16.5% 且稳定、启动快 3–6×**。Strata 仅在 PCIe 快档能达 66–67 tok/s，与 Seppia 接近但会掉到慢档。因此登录自启选择 **Seppia 引擎**（`model_service.py` 默认 `engine=seppia`）。逐轮数据：`60_ai/ai_test/Model_Server/README.md` §7 与 `D:\tmp\strata_bench\results.json`。
