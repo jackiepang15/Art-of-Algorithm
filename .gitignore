@@ -4,6 +4,7 @@ __pycache__
 tessdata
 temp*
 
+.workbuddy
 .vscode
 .venv*
 .idea
@@ -17,6 +18,7 @@ temp*
 *.html
 *.txt
 *.log
+*.lock
 *.jpg
 *.png
 *.json
