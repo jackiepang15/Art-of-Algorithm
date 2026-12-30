@@ -81,7 +81,7 @@ Start-Process -FilePath 'D:\Portable\Python\Python310\pythonw.exe' -ArgumentList
 # 查看状态 / 关停仍用 python model_service.py status / stop
 ```
 
-`pythonw.exe` 无控制台、启动器自身把引擎 stdout/stderr 追加到 `logs/model_server.log`，脚本已对 `pythonw` 做异常兜底；不要用 PowerShell `Start-Job`（会随当前会话退出）。登录自启由计划任务 `\Seppia Model Server` 以同样方式调用 `pythonw.exe`。
+`pythonw.exe` 无控制台，但 `seppia.exe` / `strata.exe` 属于 Windows 控制台子系统程序，若不加 `CREATE_NO_WINDOW`，系统会在子进程启动时另开一个 `conhost.exe` 黑色命令行窗口。脚本已对所有子进程统一传入 `creationflags=CREATE_NO_WINDOW`（`NO_WINDOW_FLAGS`），stdout/stderr 仍追加到 `logs/model_server.log`，并已对 `pythonw` 做异常兜底；实测后台启动后 `seppia.exe` 下无 `conhost.exe` 子进程，全程静默。不要用 PowerShell `Start-Job`（会随当前会话退出）。登录自启由计划任务 `\Seppia Model Server` 以同样方式调用 `pythonw.exe`。
 
 **Strata 引擎专属项**：`--strata-config PATH`（默认 UI 的 `strata-qwen4-35b-a3b-ud-iq4_xs.json`，支持 `old-models/` 归档回退）、`--strata-python PATH`、`--strata-server PATH`、`--strata-arg FLAG`（可重复，追加给 `serve/server.py`）、`--strata-env KEY=VALUE`（可重复，注入子进程环境变量）。`config.json` 中也可写 `"strata": {"config": ..., "env": {...}}` 等价于 `strata_*` 平铺键。启动 Strata 时工作目录自动设为 `D:\Portable\Strata\control`，Seppia 专属调优参数会被忽略。
 

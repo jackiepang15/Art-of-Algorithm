@@ -114,6 +114,11 @@ import urllib.request
 from datetime import datetime
 from pathlib import Path
 
+# Windows console apps (seppia.exe / strata.exe) get a new conhost window when
+# launched by a console-less parent such as pythonw.exe unless CREATE_NO_WINDOW
+# is passed. All child processes inherit this flag for truly silent background runs.
+NO_WINDOW_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+
 # ---------------------------------------------------------------------------
 # Fixed locations. All paths are ASCII so they are safe in task scheduler.
 # ---------------------------------------------------------------------------
@@ -540,7 +545,8 @@ def port_listener_info(host: str, port: int) -> str:
         return ""
     try:
         out = subprocess.run(["netstat", "-ano", "-p", "tcp"],
-                             capture_output=True, text=True, timeout=10, check=False)
+                             capture_output=True, text=True, timeout=10, check=False,
+                             creationflags=NO_WINDOW_FLAGS)
         pids = set()
         token = f"{host}:{port}"
         for line in out.stdout.splitlines():
@@ -554,7 +560,8 @@ def port_listener_info(host: str, port: int) -> str:
         ps = (f"Get-CimInstance Win32_Process | Where-Object {{ $_.ProcessId -in @({pid_list}) }} | "
               "Select-Object ProcessId,Name,CommandLine | ConvertTo-Json -Compress")
         info = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
-                              capture_output=True, text=True, timeout=15, check=False)
+                              capture_output=True, text=True, timeout=15, check=False,
+                              creationflags=NO_WINDOW_FLAGS)
         data = json.loads(info.stdout) if info.returncode == 0 and info.stdout.strip() else []
         items = data if isinstance(data, list) else [data]
         desc = []
@@ -617,6 +624,7 @@ def list_processes() -> list[dict]:
         out = subprocess.run(
             ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
             capture_output=True, text=True, timeout=20, check=False,
+            creationflags=NO_WINDOW_FLAGS,
         )
         if out.returncode != 0 or not out.stdout.strip():
             return []
@@ -721,7 +729,8 @@ def taskkill(pid: int, force: bool, tree: bool = False) -> bool:
     cmd = ["taskkill", "/F", "/PID", str(pid)] if force else ["taskkill", "/PID", str(pid)]
     if tree and force:
         cmd.insert(2, "/T")
-    res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    res = subprocess.run(cmd, capture_output=True, text=True, check=False,
+                         creationflags=NO_WINDOW_FLAGS)
     return res.returncode == 0
 
 
@@ -923,6 +932,7 @@ def start_service(args: argparse.Namespace, cfg: dict, overrides: dict, port: in
             env=env,
             stdout=log,
             stderr=subprocess.STDOUT,
+            creationflags=NO_WINDOW_FLAGS,
         )
         write_log(log, f"{engine_title} started (PID {child.pid}); waiting for it to exit.")
         while child.poll() is None:
