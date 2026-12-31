@@ -87,7 +87,7 @@ seppia serve 'E:\Models\models\Qwen4-35B-A3B-GGUF\Qwen4-35B-A3B-UD-IQ4_XS-00001-
   --vram-budget 12gb --quant kv=seal2 --embed-host --ctx 8192 --port 8003 --kv-disk off --lang zh-CN
 ```
 
-- 加载耗时 **456.7 s**：主要花在把 11.5 GB 分片 2（PLE/Engram 表）从 E 盘 USB 3.0 外置 SSD 读入并锁进固定内存（`qwen4: PLE io=ram (UVA pinned 10.73 GiB in 10 slice(s), zero-copy GPU gather)`），印证 [Strala.md](Strala.md) 的结论——PLE 必须进 RAM。注意 Windows `Get-PhysicalDisk` 将该 USB 外置盘误报为 `Generic External HDD / MediaType=HDD`，实际是 SSD；加载波动来自 USB 链路与冷缓存，而非机械寻道。
+- 加载耗时 **456.7 s**：主要花在把 11.5 GB 分片 2（PLE/Engram 表）从 E 盘 USB 3.0 外置 SSD 读入并锁进固定内存（`qwen4: PLE io=ram (UVA pinned 10.73 GiB in 10 slice(s), zero-copy GPU gather)`），印证 [Strata.md](Strata.md) 的结论——PLE 必须进 RAM。注意 Windows `Get-PhysicalDisk` 将该 USB 外置盘误报为 `Generic External HDD / MediaType=HDD`，实际是 SSD；加载波动来自 USB 链路与冷缓存，而非机械寻道。
 - 运行配置：`dense=q5_k expert=iq4_xs/q4_k | kv seal2 | spilled (10/40 VRAM, embed host)`，上下文 8192（`/v1/models` 报 `max_model_len=7952`），投机解码 `MTP-2 (q4 | auto)` + 2.3 GB parking，`moe-cache 64/256 slots x 40 layers (4.06 GiB VRAM), 16.70 GiB pinned host`，`observed_owned_bytes≈9.15 GB`。
 - API 验证：`/v1/models` 状态 `ready`、`/` 内置 Chat UI 返回 200（92 KB）、`/v1/chat/completions` 回答「1+1等于2。」正确（31 tokens / 2.26 s）。
 - 吞吐（256 tokens，temperature 0.7，含 reasoning）：首次 **6.60 s ≈ 39 tok/s**，稳态 **4.92 s ≈ 52 tok/s**；`/metrics` 显示 MTP 草稿接受 358 / 676（≈53%），`spec_accept_rate=2.06`。
@@ -221,7 +221,7 @@ seppia doctor <model.gguf>
 | 引擎                          | 模型格式                                | 备注                                                                                                                                                                                                                                     |
 | ----------------------------- | --------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Ollama / Unsloth llama-server | GGUF 分片 + mmproj                      | 见 [Ollama.md](Ollama.md)，`qwen4:35b` 32K context                                                                                                                                                                                       |
-| Strata                        | `.strata` + `Qwen4-35B-A3B-PLE-Q4.gguf` | 见 [Strala.md](Strala.md)；2026-12-30 在 `127.0.0.1:7831/v1` 实测 `qwen4-35b-a3b-compact`（`--kv int8 --ple-io ram --spec 3`，MTP-3）：256 tok 三次 52.3 / 57.2 / 55.8 tok/s（均值 55.1），1024 tok 54.0 tok/s；早期同机记录 62–63 tok/s |
+| Strata                        | `.strata` + `Qwen4-35B-A3B-PLE-Q4.gguf` | 见 [Strata.md](Strata.md)；2026-12-30 在 `127.0.0.1:7831/v1` 实测 `qwen4-35b-a3b-compact`（`--kv int8 --ple-io ram --spec 3`，MTP-3）：256 tok 三次 52.3 / 57.2 / 55.8 tok/s（均值 55.1），1024 tok 54.0 tok/s；早期同机记录 62–63 tok/s |
 | Seppia                        | GGUF / Safetensors / NVFP4 / FP8 / EXL3 | 自建 CUDA kernel，无 Python；PLE 自动 `io=ram` 锁进固定内存；本机 `UD-IQ4_XS` 调优后 256 tok 65–70、1024 tok 68–76 tok/s（E 盘原路径复测 64.61 / 67.57，收敛记录见上文）                                                                 |
 
 官方基准（非本机实测）：RTX 3090 上 Qwen4-35B-A3B `UD-IQ4_XS` 单流 529 tok/s、C=8 718 tok/s；RTX 4090 上单流 707.7 tok/s、C=8 1195.6 tok/s；RTX 5090 上 NVFP4 单流 847.9 tok/s。本机 12 GB 显存需 `--vram-budget 12gb` + `kv=seal2` + `--embed-host`，速度会显著低于 24 GB 卡。

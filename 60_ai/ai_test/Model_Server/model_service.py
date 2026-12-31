@@ -33,12 +33,13 @@ FILE USAGE
      command-line arguments > config.json (next to this file)
                             > local Strata config files > built-in DEFAULTS
    Strata references: shell-prefs.json (port 7831), state.json (API key),
-   strata-qwen4-35b-a3b-ud-iq4_xs.json / -compact.json (model name and engine args).
-   A null port / api_key / model_id in config.json means "read from Strata".
+   strata-qwen4-35b-a3b-ud-iq4_xs.json (engine args for engine=strata).
+   A null port / api_key in config.json means "read from Strata"; model_id
+   defaults to "qwen4-35b-a3b-ud-iq4_xs" for Seppia.
 
    For engine=strata the UI JSON is passed verbatim to serve/server.py --config:
-   its "args" (including "user_args"), "env", "model_name" and "aliases" decide
-   the engine flags and served model names. This launcher only adds --host,
+   its "args" (including "user_args"), "env" and "model_name" decide
+   the engine flags and served model name. This launcher only adds --host,
    --port, --api-key and optional --strata-arg / strata_extra_args.
 
 4. Logs and single-instance protection:
@@ -136,10 +137,7 @@ USERPROFILE = Path(os.environ.get("USERPROFILE", Path.home()))
 # Strata configuration files used as the reference for port / key / model ID / engine args.
 STRATA_SHELL_PREFS = LOCALAPPDATA / "Strata" / "shell-prefs.json"
 STRATA_STATE = USERPROFILE / ".strata" / "data" / "state.json"
-STRATA_MODEL_CONFIG_COMPACT = LOCALAPPDATA / "Strata" / "install" / "strata-qwen4-35b-a3b-compact.json"
-STRATA_MODEL_CONFIG_COMPACT_ARCHIVE = (
-    LOCALAPPDATA / "Strata" / "install" / "old-models" / "strata-qwen4-35b-a3b-compact.json"
-)
+DEFAULT_MODEL_ID = "qwen4-35b-a3b-ud-iq4_xs"
 STRATA_MODEL_CONFIG_UD = LOCALAPPDATA / "Strata" / "install" / "strata-qwen4-35b-a3b-ud-iq4_xs.json"
 STRATA_MODEL_CONFIG_UD_ARCHIVE = (
     LOCALAPPDATA / "Strata" / "install" / "old-models" / "strata-qwen4-35b-a3b-ud-iq4_xs.json"
@@ -415,16 +413,14 @@ def resolve_api_key(cfg: dict) -> str:
 
 
 def resolve_model_id(cfg: dict) -> str:
-    """Report the model name clients expect (from the selected engine's Strata config)."""
+    """Report the model name clients expect."""
     if cfg.get("model_id"):
         return str(cfg["model_id"])
     if str(cfg.get("engine", "seppia")).lower() == "strata":
         model_cfg = read_json(resolve_strata_config(cfg), quiet=True)
         if model_cfg.get("model_name"):
             return str(model_cfg["model_name"])
-    model_cfg = read_json(STRATA_MODEL_CONFIG_COMPACT, quiet=True) or \
-        read_json(STRATA_MODEL_CONFIG_COMPACT_ARCHIVE, quiet=True)
-    return str((model_cfg or {}).get("model_name") or "qwen4-35b-a3b-compact")
+    return DEFAULT_MODEL_ID
 
 
 def build_seppia_command(cfg: dict, port: int, api_key: str, model_id: str) -> tuple[list[str], Path, dict | None]:

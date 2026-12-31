@@ -1,4 +1,4 @@
-# Strala
+# Strata
 
 Strata 本地跑 Qwen4-35B-A3B 的推理提速经验。核心结论：**先查引擎日志找真实瓶颈，别急着调显存和投机解码参数**；本机瓶颈是外接机械硬盘上的 PLE n-gram 表随机读取，把 `--ple-io` 从 `direct` 改成 `ram` 后 decode 从 **7.7 tok/s 提到 62–63 tok/s（约 8×）**，长提示 prefill 从 36 tok/s 提到 **1001 tok/s（约 28×）**。
 

@@ -2,12 +2,12 @@
 
 ## 模型服务启动经验 - Qwen 4
 
-本目录用 `model_service.py`（原名 `seppia_service.py`）启停 `Qwen4-35B-A3B` 服务，支持两种推理引擎：
+本目录用 `model_service.py` 启停 `Qwen4-35B-A3B` 服务，支持两种推理引擎：
 
 - `--engine seppia`：直接 `seppia.exe serve`，吞吐参数由本目录 `config.json` 与 CLI 控制（默认引擎，1M 上下文保 vision 最优档）。
-- `--engine strata`：启动 Strata 自己的 `serve/server.py --engine strata`，**模型参数直接取 Strata UI 写入的 `C:\Users\Jackie-Desktop\AppData\Local\Strata\install\strata-qwen4-35b-a3b-ud-iq4_xs.json`**（`args` / `user_args` / `env` / `model_name` / `aliases`）。
+- `--engine strata`：启动 Strata 自己的 `serve/server.py --engine strata`，**模型参数直接取 Strata UI 写入的 `C:\Users\Jackie-Desktop\AppData\Local\Strata\install\strata-qwen4-35b-a3b-ud-iq4_xs.json`**（`args` / `user_args` / `env` / `model_name`）。
 
-两种引擎**沿用同一套 Strata 端口、API Key 与模型名别名**，使 VS Code 等已有 OpenAI 兼容客户端无需改动即可在 Seppia 与 Strata 之间切换。开机自启采用 **Windows 任务计划程序（At log on）**，不使用 VBS / 启动文件夹。
+两种引擎**沿用同一套 Strata 端口、API Key 与模型名别名**，使 VS Code 等已有 OpenAI 兼容客户端无需改动即可在 Seppia 与 Strata 之间切换。开机自启采用 **Windows 任务计划程序（At log on）**。
 
 ---
 
@@ -16,7 +16,7 @@
 | 文件 | 作用 |
 | --- | --- |
 | `model_service.py` | **统一服务控制脚本**（纯标准库）：`start`（默认）/ `stop` / `restart` / `status`；`--engine seppia\|strata` 选择引擎；解析配置与 CLI 参数，拉起或关停对应引擎及其子进程 |
-| `config.json` | 默认参数覆盖文件，含 `"engine"` 与 `"strata"` 段；`port` / `api_key` / `model_id` 为 `null` 表示运行时从 Strata 读取 |
+| `config.json` | 默认参数覆盖文件，含 `"engine"` 与 `"strata"` 段；`port` / `api_key` 为 `null` 表示运行时从 Strata 读取，`model_id` 固定为 `qwen4-35b-a3b-ud-iq4_xs` |
 | `logs/model_server.log` | **唯一固定日志文件**（旧的 `seppia_server.log` 首次运行自动迁移），每次启停追加、不截断；含会话分隔头、生效的 CLI 覆盖、引擎自身输出 |
 | `logs/model_server.lock` | 记录当前启动器 PID，防止重复启动（`stop` 后自动清理；兼容旧 `seppia_server.lock`） |
 
@@ -32,8 +32,10 @@
 | --- | --- | --- |
 | 端口 | `%LOCALAPPDATA%\Strata\shell-prefs.json` → `port` | `127.0.0.1:7831` |
 | API Key | `~\.strata\data\state.json` → `serving.apiKey` | `sk-strata-…`（与 VS Code 配置一致） |
-| 模型名（Seppia） | `%LOCALAPPDATA%\Strata\install\strata-qwen4-35b-a3b-compact.json` → `model_name` | `qwen4-35b-a3b-compact` |
-| Strata UI 运行配置 | `%LOCALAPPDATA%\Strata\install\strata-qwen4-35b-a3b-ud-iq4_xs.json` | `model_name=qwen4-35b-a3b-ud-iq4_xs`，`aliases=["qwen4-35b-a3b-compact"]` |
+| 模型名（Seppia） | `config.json` → `model_id`（未设置时用脚本内置 `DEFAULT_MODEL_ID`） | `qwen4-35b-a3b-ud-iq4_xs` |
+| Strata UI 运行配置 | `%LOCALAPPDATA%\Strata\install\strata-qwen4-35b-a3b-ud-iq4_xs.json` | `model_name=qwen4-35b-a3b-ud-iq4_xs` |
+
+VS Code 的 `%APPDATA%\Code\User\chatLanguageModels.json` 中自定义端点模型 `id` 已同步为 `qwen4-35b-a3b-ud-iq4_xs`，两引擎与 VS Code 统一使用同一名称。
 
 Strata 引擎的 `args` 由 UI 维护：`--pack ...\qwen4-35b-a3b-ud-iq4_xs --native ...\trunk40-UD-IQ4_XS.gguf --ple-gguf ...-00002-of-00002.gguf --kv int8 --vision --spec 2 --max-context 1048576 --kv-resident 16384 --vram-reserve-mib 128`；`user_args`（`--vram-reserve-mib 128`）在每次启动时覆盖生成的 `args`，`env` 含 `STRATA_ADAPT_LAG=0`、`STRATA_ADAPT_FETCH=0`。本脚本只追加 `--host`、`--port`、`--api-key`，不会改写 UI 配置文件。注意 UI JSON 里 `"port": 8080` 会被本脚本的 `--port`（默认 7831）覆盖，所以两引擎与 VS Code 共用 7831。
 
@@ -104,7 +106,7 @@ Start-Process -FilePath 'D:\Portable\Python\Python310\pythonw.exe' -ArgumentList
 
 其他 1M + vision 约束下的负收益项：`--quant vision=nvfp4/int8`（降视觉精度或组合无收益）、`kv-resident 49152 / 32768 / 81920 / 98304`、`draft-tokens 4 / 5`、`prefill 1024 / 2048`、`kv-disk auto`、`min-confidence 0`、`itl-target-ms 0`、`max-batch 1`、`checkpoint-slots 2`、`qcache off`、`cache-isolation off`。
 
-**最终 1M 配置（已写入 `config.json`）**：`--vram-budget 12gb --quant kv=int8 --ctx 1048576 --kv-resident 65536 --kv-host-budget auto --moe-host-budget 16gb --kv-disk off --draft-tokens 3 --vram-reserve off --lm-head-q6 on --prefill-chunk 512 --ple-io mmap --embed-host --vision dynamic`。`model_service.py` 新增 `--vision` 与 `--moe-host-budget` 参数及对应 config.json 字段（含 `old-models/` 配置归档回退）。8003 端口端到端实测：`/v1/models` 为 `max_model_len=1048576`、`input_modalities=["text", "image"]`，VSCode 原模型名 `qwen4-35b-a3b-compact` 文本请求与 1×1 红色 PNG 识图请求均 HTTP 200（回答「红色」），加载 22.5 s。逐轮数据：`D:\tmp\seppia_1m_iter_v2.log`、`D:\tmp\seppia_ab_1m.log`；脚本：`D:\tmp\seppia_sweep_1m_v2.py`、`D:\tmp\seppia_ab_1m.py`。
+**最终 1M 配置（已写入 `config.json`）**：`--vram-budget 12gb --quant kv=int8 --ctx 1048576 --kv-resident 65536 --kv-host-budget auto --moe-host-budget 16gb --kv-disk off --draft-tokens 3 --vram-reserve off --lm-head-q6 on --prefill-chunk 512 --ple-io mmap --embed-host --vision dynamic`。`model_service.py` 新增 `--vision` 与 `--moe-host-budget` 参数及对应 config.json 字段（含 `old-models/` 配置归档回退）。8003 端口端到端实测：`/v1/models` 为 `max_model_len=1048576`、`input_modalities=["text", "image"]`，模型名 `qwen4-35b-a3b-ud-iq4_xs` 文本请求与 1×1 红色 PNG 识图请求均 HTTP 200（回答「红色」），加载 22.5 s。逐轮数据：`D:\tmp\seppia_1m_iter_v2.log`、`D:\tmp\seppia_ab_1m.log`；脚本：`D:\tmp\seppia_sweep_1m_v2.py`、`D:\tmp\seppia_ab_1m.py`。
 
 #### 3.4 Strata 内部优化（1M + vision）
 
@@ -118,7 +120,7 @@ UI 基线为 `--max-context 1048576 --kv int8 --vision --spec 2 --kv-resident 16
 | 仅 `STRATA_ADAPT_LAG=0` + `STRATA_ADAPT_FETCH=0` | 66.85（快档）/ 55.39（慢档） | 主要提速项，但 512 reserve 易受 WDDM 分页影响 |
 | 仅 `--vram-reserve-mib 128` / `--expert-cache off` / `STRATA_KVA=1` | 60.50 / 58.05 / 56.52 | +1%~+9% 但未配对，弱于组合 |
 | `--spec 3` / `--spec 4` / `--lookup-max-t 0` / `--prefill 2048` / `STRATA_KQP_PARALLEL=0` | 52.06 / — / 53.51 / 53.26 / 52.11 | 负收益 |
-| `STRATA_ROUTE_PRIOR=1.5` / `STRATA_ROUTE_TAIL_SKIP=7` / 两者 | 52.47 / 53.82 / 53.81 | 旧 Compact 的提速开关在 0.1.97 GGUF 引擎上负收益 |
+| `STRATA_ROUTE_PRIOR=1.5` / `STRATA_ROUTE_TAIL_SKIP=7` / 两者 | 52.47 / 53.82 / 53.81 | 旧版路由提速开关在 0.1.97 GGUF 引擎上负收益 |
 | `STRATA_RAM_KEEP_GIB=0` / `--kv-resident 32768/8192/4096` / `--expert-cache off + 128` | 55.13 / 54.41 / 55.89 / 55.31 / 62.54 | 无稳定增益或弱于最终组合 |
 
 提速机制：`--vram-reserve-mib 128` 让引擎运行时保有 ~876–933 MiB 空闲显存（512 档仅 ~636–663 MiB，低于 WDDM 960 MiB 安全线会触发分页，`link_gbps` 从 12.2 掉到 11.6、PCIe 专家读取比例 0.5%→1.8%）；关闭 `ADAPT_LAG/ADAPT_FETCH` 减少自适应专家预取开销（`STRATA_ADAPT_FETCH=0` 与逐 bit 一致的文本略有差异）。最终 UI 配置备份：`strata-qwen4-35b-a3b-ud-iq4_xs.json.opt-backup-20261230-ud`。
@@ -160,7 +162,7 @@ schtasks /Delete /TN "Seppia Model Server" /F
 ### 5. 日志与常见排查
 
 - 所有启动器消息与引擎输出都**追加**到 `logs/model_server.log`，每次启动有 `[launcher] Session started (PID ..., engine ...)` 分隔，API Key 在命令行日志中显示为 `<redacted>`。
-- 不带 API Key 请求 `/v1/models` 返回 `401`，带 Strata Key 返回 `200` 且 `id=qwen4-35b-a3b-compact`，属预期。
+- 不带 API Key 请求 `/v1/models` 返回 `401`，带 Strata Key 返回 `200` 且 `id=qwen4-35b-a3b-ud-iq4_xs`，属预期。
 - 端口被 Strata 桌面版或其他服务占用时脚本直接跳过并写日志（不会抢端口）；`stop` 会打印占用者 PID/进程名且不误杀外部进程。需要共存时给其中一个传 `--port 8003`。
 - 停止服务：`python model_service.py stop`；或 `taskkill /F /IM seppia.exe`，启动器检测到子进程退出后自动清理锁文件并结束；也可用 `schtasks /End /TN "Seppia Model Server"`。
 - 若日志出现 `Seppia exited with code 3221225786`（`0xC000013A`，STATUS_CONTROL_C_EXIT）或临时终端会话报 `exit code 127`，说明承载它的控制台会话关闭时向进程组发了 Ctrl+C，不是模型或配置故障；用 `pythonw.exe` + `CREATE_NO_WINDOW` 后台启动或任务计划程序可避免。
@@ -172,4 +174,4 @@ schtasks /Delete /TN "Seppia Model Server" /F
 ### 6. 关联文档
 
 - Seppia 安装、SHA-256 与加载优化实测：`..\..\Seppia.md`
-- Strata 端口与 API Key 机制：`..\..\Strala.md`
+- Strata 端口与 API Key 机制：`..\..\Strata.md`
