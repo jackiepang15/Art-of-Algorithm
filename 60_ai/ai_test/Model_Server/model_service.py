@@ -119,6 +119,13 @@ from pathlib import Path
 # launched by a console-less parent such as pythonw.exe unless CREATE_NO_WINDOW
 # is passed. All child processes inherit this flag for truly silent background runs.
 NO_WINDOW_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+# Detached launch: the engine gets no console and its own process group, so it
+# survives its short-lived launcher (and the CLI/background task that invoked it).
+# DETACHED_PROCESS must not be combined with CREATE_NO_WINDOW on Windows.
+DETACH_FLAGS = (
+    getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    if os.name == "nt" else 0
+)
 
 # ---------------------------------------------------------------------------
 # Fixed locations. All paths are ASCII so they are safe in task scheduler.
@@ -182,6 +189,14 @@ DEFAULTS = {
     "strata_config": str(STRATA_MODEL_CONFIG_UD),
     "strata_extra_args": [],
     "strata_env": {},
+    # One physical dense copy: shard 1 is the canonical master (it is a superset of
+    # trunk40 and holds blk.40 for Seppia); Strata's trunk40 view is derived on demand
+    # from shard 1 and pruned when Seppia runs.  Regeneration is byte-for-byte
+    # deterministic, so the ~0.8 GiB pack keeps valid expert offsets across switches.
+    "single_copy": True,
+    "strata_control_dir": r"D:\Portable\Strata\control",
+    "strata_split_tool": r"D:\Portable\Strata\control\tools\qwen4_split_gguf.py",
+    "strata_pack_tool": r"D:\Portable\Strata\control\tools\iq_pack.py",
 }
 
 # Command-line argument name -> config key. None values are ignored so that
@@ -214,6 +229,7 @@ ARG_TO_CONFIG_KEY = {
     "strata_python": "strata_python",
     "strata_server": "strata_server",
     "strata_config": "strata_config",
+    "single_copy": "single_copy",
 }
 
 
@@ -226,8 +242,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         epilog="Precedence: CLI args > config.json > Strata configs > built-in defaults.",
     )
     parser.add_argument(
-        "action", nargs="?", choices=["start", "stop", "restart", "status"], default=None,
-        help="Service action (default: start).",
+        "action", nargs="?", choices=["start", "stop", "restart", "status", "sync"], default=None,
+        help="Service action: start, stop, restart, status, or sync (derive/prune the Strata trunk view).",
     )
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--start", action="store_true", help="Start the service (default).")
@@ -297,6 +313,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         help="Set one environment variable for the Strata server process; repeatable.")
 
     misc = parser.add_argument_group("Logging and extra flags")
+    misc.add_argument("--single-copy", action=argparse.BooleanOptionalAction, default=None,
+                      help="Keep only shard 1 on disk and derive/prune the Strata trunk40 view on engine switch (default: on).")
+    misc.add_argument("--supervise", action="store_true",
+                      help="Keep the launcher attached until the engine exits (legacy foreground supervisor mode). "
+                           "Default: launch detached and return once the endpoint is ready.")
+    misc.add_argument("--no-wait-ready", action="store_true",
+                      help="Return immediately after launching the detached engine instead of waiting for readiness.")
+    misc.add_argument("--wait-ready-sec", type=int, default=180,
+                      help="Max seconds to wait for /v1/models readiness in detached mode (default: 180; 0 = no wait).")
     misc.add_argument("--lang", help="Built-in UI locale, e.g. zh-CN or en (Seppia).")
     misc.add_argument("--log-level", choices=["TRACE", "DEBUG", "INFO", "WARN", "ERROR", "OFF"],
                       help="Seppia stderr log level (default: INFO).")
@@ -844,10 +869,146 @@ def status_service(cfg: dict, host: str, port: int, api_key: str, model_id: str,
     return 0 if summary["running"] else 3
 
 
+def _arg_value(args: list, flag: str) -> str | None:
+    """Return the value following flag in a Strata UI config arg list."""
+    if isinstance(args, list) and flag in args[:-1]:
+        return str(args[args.index(flag) + 1])
+    return None
+
+
+def _strata_prepared(cfg: dict):
+    """Import Strata's prepared_files helper so stamps match what Strata's own setup expects."""
+    control_dir = str(cfg.get("strata_control_dir") or DEFAULT_STRATA_PYTHON.parents[2])
+    if control_dir not in sys.path:
+        sys.path.insert(0, control_dir)
+    try:
+        from strata_control import prepared_files  # type: ignore
+        return prepared_files
+    except Exception:
+        return None
+
+
+def sync_unified_data(cfg: dict, engine: str, log, dry_run: bool = False) -> int:
+    """Keep one physical dense copy: shard 1 is canonical; trunk40 is derived/pruned on demand.
+
+    Strata's trunk40 view is a byte-for-byte deterministic function of shard 1 (verified
+    by SHA-256), and its .prepared.json stamp + the ~0.8 GiB pack remain valid across
+    regeneration.  Deleting only the stamped derived trunk40 when Seppia runs reclaims
+    ~18.6 GiB; starting Strata rebuilds it (~3 min) before launching the engine.
+    """
+    if not cfg.get("single_copy", True):
+        return 0
+    shard1 = Path(cfg["model"])
+    strata_cfg = read_json(resolve_strata_config(cfg), quiet=True)
+    sargs = strata_cfg.get("args") if isinstance(strata_cfg.get("args"), list) else []
+    trunk_arg = _arg_value(sargs, "--native")
+    pack_arg = _arg_value(sargs, "--pack")
+    if not trunk_arg or not pack_arg:
+        write_log(log, "single-copy: Strata config has no --native/--pack; skipping sync.")
+        return 0
+    trunk, pack = Path(trunk_arg), Path(pack_arg)
+    stamp = trunk.with_name(trunk.name + ".prepared.json")
+
+    # Never touch anything that is not provably a stamped derived trunk view beside shard 1.
+    if (trunk.parent.resolve() != shard1.parent.resolve()
+            or "trunk" not in trunk.name.lower()
+            or not stamp.is_file()):
+        write_log(log, f"single-copy: refusing to manage {trunk} (not a stamped derived trunk view beside shard 1).")
+        return 1
+    try:
+        stamp_data = json.loads(stamp.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        stamp_data = {}
+    if stamp_data.get("tool") != "qwen4_split_gguf":
+        write_log(log, f"single-copy: refusing to manage {trunk} (stamp tool is not qwen4_split_gguf).")
+        return 1
+    split_args = (stamp_data.get("source") or {}).get("args") or []
+    pf = _strata_prepared(cfg)
+    python = str(cfg["strata_python"])
+
+    def run_prepare(cmd: list[str]) -> bool:
+        write_log(log, "single-copy: " + " ".join(cmd))
+        if dry_run:
+            print("[dry-run] " + " ".join(cmd))
+            return True
+        res = subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT, check=False,
+                             creationflags=NO_WINDOW_FLAGS)
+        return res.returncode == 0
+
+    if str(engine).lower() == "strata":
+        need_trunk = (not pf.current(trunk, shard1, "qwen4_split_gguf", args=split_args)
+                      if pf else not trunk.is_file())
+        if need_trunk:
+            write_log(log, f"single-copy: deriving {trunk.name} from {shard1.name} (~3 min, one time)...")
+            if dry_run:
+                print(f"[dry-run] derive {trunk} from {shard1}")
+            else:
+                cmd = [python, str(cfg["strata_split_tool"]), "--gguf", str(shard1), "--out", str(trunk)]
+                if not run_prepare(cmd):
+                    write_log(log, "single-copy: FAILED to derive trunk view.")
+                    return 1
+                if pf:
+                    pf.stamp(trunk, "qwen4_split_gguf", source=pf.source_identity(shard1, split_args))
+        if not (pack / "native_experts.txt").is_file():
+            write_log(log, f"single-copy: rebuilding Strata pack in {pack}...")
+            if dry_run:
+                print(f"[dry-run] build pack {pack} from {trunk}")
+            else:
+                cmd = [python, str(cfg["strata_pack_tool"]), "--gguf", str(trunk),
+                       "--out", str(pack), "--compat-bf16"]
+                if not run_prepare(cmd):
+                    write_log(log, "single-copy: FAILED to rebuild Strata pack.")
+                    return 1
+                if pf:
+                    pf.stamp(pack, "iq_pack", source=pf.source_identity(trunk))
+        return 0
+
+    # Seppia: prune the derived trunk view so only shard 1 (the canonical master) remains.
+    if trunk.is_file():
+        if any(str(p.get("Name") or "").lower() == "strata.exe" for p in list_processes()):
+            write_log(log, f"single-copy: Strata is still running; keeping {trunk.name} for now.")
+            return 0
+        freed = trunk.stat().st_size
+        if dry_run:
+            print(f"[dry-run] prune derived {trunk} ({freed / 1024**3:.2f} GiB), keep {stamp.name}")
+            write_log(log, f"single-copy: would prune {trunk.name} ({freed:,} bytes).")
+            return 0
+        trunk.unlink()  # direct OS unlink; keep the .prepared.json stamp for Strata
+        write_log(log, f"single-copy: pruned derived {trunk.name} ({freed / 1024**3:.2f} GiB reclaimed); "
+                       "shard 1 + pack + stamp kept.")
+        print(f"single-copy: reclaimed {freed / 1024**3:.2f} GiB (derived trunk40 pruned; shard 1 kept).")
+    return 0
+
+
+def wait_until_ready(child: subprocess.Popen, engine_title: str, host: str, port: int,
+                     api_key: str, timeout_sec: int, log) -> int:
+    """Poll /v1/models until ready, early child exit, or timeout. Return 0 ready/failed-to-confirm, 1 died."""
+    url = f"http://{host}:{port}/v1/models"
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    started = time.monotonic()
+    while time.monotonic() - started < timeout_sec:
+        if child.poll() is not None:
+            write_log(log, f"{engine_title} exited early with code {child.returncode} during startup.")
+            return 1
+        if port_is_open(host, port):
+            try:
+                headers = {"Authorization": "Bearer " + api_key} if api_key else {}
+                with opener.open(urllib.request.Request(url, headers=headers), timeout=3) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                if data.get("data"):
+                    write_log(log, f"Endpoint ready: {url} (state={data['data'][0].get('state')}).")
+                    return 0
+            except (urllib.error.URLError, ValueError, OSError, IndexError):
+                pass
+        time.sleep(1)
+    write_log(log, f"WARNING: endpoint not ready within {timeout_sec}s; {engine_title} PID {child.pid} still starting.")
+    return 0
+
+
 def start_service(args: argparse.Namespace, cfg: dict, overrides: dict, port: int,
                   api_key: str, model_id: str, host: str, cmd: list[str],
                   cwd: Path, env: dict | None, redacted_cmd: str, log) -> int:
-    """Start the selected engine and wait for it to exit (regular foreground launcher mode)."""
+    """Start the selected engine detached by default (or as a foreground supervisor with --supervise)."""
     engine = str(cfg.get("engine", "seppia")).lower()
     engine_title = "Strata" if engine == "strata" else "Seppia"
     write_log(log, "=" * 78)
@@ -884,6 +1045,11 @@ def start_service(args: argparse.Namespace, cfg: dict, overrides: dict, port: in
         release_lock()
         return 0
 
+    rc = sync_unified_data(cfg, engine, log)
+    if rc != 0:
+        release_lock()
+        return rc
+
     delay = max(0, int(cfg.get("startup_delay_sec", 0)))
     if delay:
         write_log(log, f"Waiting {delay}s for the desktop/GPU session to settle...")
@@ -893,6 +1059,8 @@ def start_service(args: argparse.Namespace, cfg: dict, overrides: dict, port: in
     write_log(log, "Command: " + redacted_cmd)
     write_log(log, f"Appending {engine_title} stdout/stderr to {LOG_FILE}")
 
+    detached = not bool(getattr(args, "supervise", False))
+    wait_ready_sec = 0 if getattr(args, "no_wait_ready", False) else max(0, int(getattr(args, "wait_ready_sec", 180)))
     child = None
 
     def stop_child(signum, _frame):
@@ -908,17 +1076,18 @@ def start_service(args: argparse.Namespace, cfg: dict, overrides: dict, port: in
         write_log(log, "Session stopped.")
         raise SystemExit(0)
 
-    # Register graceful shutdown handlers so the GPU memory is released.
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        try:
-            signal.signal(sig, stop_child)
-        except (OSError, ValueError):
-            pass
-    if hasattr(signal, "SIGBREAK"):
-        try:
-            signal.signal(signal.SIGBREAK, stop_child)
-        except (OSError, ValueError):
-            pass
+    # Supervisor mode only: register graceful shutdown handlers so GPU memory is released.
+    if not detached:
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            try:
+                signal.signal(sig, stop_child)
+            except (OSError, ValueError):
+                pass
+        if hasattr(signal, "SIGBREAK"):
+            try:
+                signal.signal(signal.SIGBREAK, stop_child)
+            except (OSError, ValueError):
+                pass
 
     try:
         # stdout and stderr share the same append-mode file handle.
@@ -928,8 +1097,22 @@ def start_service(args: argparse.Namespace, cfg: dict, overrides: dict, port: in
             env=env,
             stdout=log,
             stderr=subprocess.STDOUT,
-            creationflags=NO_WINDOW_FLAGS,
+            creationflags=DETACH_FLAGS if detached else NO_WINDOW_FLAGS,
+            start_new_session=detached if os.name != "nt" else False,
         )
+        if detached:
+            # The lock now tracks the detached engine PID so status/stop keep working
+            # after this short-lived launcher exits. release_lock() in finally is a no-op
+            # because the lock no longer belongs to os.getpid().
+            try:
+                LOCK_FILE.write_text(str(child.pid), encoding="ascii")
+            except OSError:
+                pass
+            write_log(log, f"{engine_title} started detached (PID {child.pid}).")
+            if wait_ready_sec:
+                rc = wait_until_ready(child, engine_title, host, port, api_key, wait_ready_sec, log)
+                return rc
+            return 0
         write_log(log, f"{engine_title} started (PID {child.pid}); waiting for it to exit.")
         while child.poll() is None:
             time.sleep(1)
@@ -974,6 +1157,8 @@ def main(argv: list[str] | None = None) -> int:
     with LOG_FILE.open("a", encoding="utf-8", buffering=1) as log:
         if args.action == "status":
             return status_service(cfg, host, port, api_key, model_id, log, args.dry_run)
+        if args.action == "sync":
+            return sync_unified_data(cfg, cfg["engine"], log, args.dry_run)
         if args.action == "stop":
             return stop_service(cfg, host, port, api_key, model_id, log, args.dry_run)
         if args.action == "restart":

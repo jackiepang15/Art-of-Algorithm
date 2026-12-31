@@ -15,10 +15,10 @@
 
 | 文件 | 作用 |
 | --- | --- |
-| `model_service.py` | **统一服务控制脚本**（纯标准库）：`start`（默认）/ `stop` / `restart` / `status`；`--engine seppia\|strata` 选择引擎；解析配置与 CLI 参数，拉起或关停对应引擎及其子进程 |
-| `config.json` | 默认参数覆盖文件，含 `"engine"` 与 `"strata"` 段；`port` / `api_key` 为 `null` 表示运行时从 Strata 读取，`model_id` 固定为 `qwen4-35b-a3b-ud-iq4_xs` |
+| `model_service.py` | **统一服务控制脚本**（纯标准库）：`start`（默认）/ `stop` / `restart` / `status` / `sync`；`--engine seppia\|strata` 选择引擎；解析配置与 CLI 参数，拉起或关停对应引擎及其子进程，并按需派生/清理 Strata 的 `trunk40` 视图 |
+| `config.json` | 默认参数覆盖文件，含 `"engine"`、`"single_copy": false` 与 `"strata"` 段；`port` / `api_key` 为 `null` 表示运行时从 Strata 读取，`model_id` 固定为 `qwen4-35b-a3b-ud-iq4_xs` |
 | `logs/model_server.log` | **唯一固定日志文件**（旧的 `seppia_server.log` 首次运行自动迁移），每次启停追加、不截断；含会话分隔头、生效的 CLI 覆盖、引擎自身输出 |
-| `logs/model_server.lock` | 记录当前启动器 PID，防止重复启动（`stop` 后自动清理；兼容旧 `seppia_server.lock`） |
+| `logs/model_server.lock` | 记录当前引擎 PID（分离模式）或监督启动器 PID（`--supervise`），防止重复启动（`stop` 后自动清理；兼容旧 `seppia_server.lock`） |
 
 服务地址：`http://127.0.0.1:7831/v1`（`/v1/models`、`/v1/chat/completions`、`/metrics`、`/` 内置 Chat UI）。
 
@@ -88,6 +88,8 @@ Start-Process -FilePath 'D:\Portable\Python\Python310\pythonw.exe' -ArgumentList
 
 **关停说明**：`stop` 同时识别两种引擎——匹配本服务端口（`--port 7831`）或模型路径的 `seppia.exe`，匹配 `--config <strata 配置>` / `--port` 的 Strata `serve/server.py` 及其子进程 `strata.exe` / `strata-vision.exe`，以及本目录的 `model_service.py` 启动器进程；先尝试温和终止，6 秒内端口未释放再强制结束（Strata 用 `taskkill /T` 结束整棵进程树），并清理锁文件。它不会误杀其他实例；若端口被 Strata 桌面版等外部进程占用，`stop` 会打印占用者的 PID / 进程名并拒绝终止。其他通用参数：`--host`、`--port`、`--api-key`、`--model-id`、`--model`、`--seppia-exe`、`--startup-delay`、`--log-level`、`--lang`、`--config PATH`、`--extra-arg FLAG`（可重复透传原始 flag）。
 
+**启动模式（默认分离）**：`start` / `restart` 以 `DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP` 拉起引擎，等待 `/v1/models` 变为 `ready`（默认最多 180 s，可由 `--wait-ready-sec` / `--no-wait-ready` 调整）后**自动结束命令**，引擎独立存活、锁文件记录引擎 PID，`status` / `stop` 照常工作；这样后台任务、脚本与计划任务不会因常驻监督进程而挂起。如需旧版「启动器常驻并监督子进程直到退出」模式，加 `--supervise`。
+
 #### 3.2 统一测速口径（1M 上下文，保留 vision）
 
 8003 端口、同一组 6 条中英混合长文本提示 × 2 轮 = 12 个样本、`temperature=0`、`enable_thinking=false`、`max_tokens=256`，取引擎日志里的纯 decode 吞吐（`strata serve: ... generated in ... ms (... tok/s)` 与 `[seppia:perf] generated/decode_s`）。全程 1M 上下文（两引擎 `/v1/models` 均 `max_model_len=1048576`）、保留 vision（Strata `input_modalities=["text","image"]`，Seppia `--vision dynamic`），以 ABBA 配对抵消时间漂移。脚本：`D:\tmp\engine_bench.py`、`D:\tmp\run_batch.py`、`D:\tmp\make_strata_variants.py`，逐轮结果 `D:\tmp\strata_bench\results.json`。
@@ -136,6 +138,19 @@ UI 基线为 `--max-context 1048576 --kv int8 --vision --spec 2 --kv-resident 16
 
 在 Strata 的“快档”（PCIe 12.2 GB/s、空闲显存 ≥876 MiB）里它可到 66–67 tok/s，与 Seppia 接近，但本机状态会偶发切换到“慢档”（54–56 tok/s），而 Seppia 三次均在 63.8–65.2，稳定性也更好。故 `config.json` 保持 `"engine": "seppia"`，登录任务运行 `model_service.py`（默认 Seppia）。
 
+#### 3.6 单份数据零转换统一（当前方案）
+
+**结论：两引擎现在直接读同一份物理 GGUF，切引擎的文件转换耗时 3 min → 0 s**（切换只剩引擎停机/启动本身）。
+
+关键发现（2026-12-31）：Seppia 既能读合并张量，也能读 Strata 的拆分张量；Strata 的 GGUF 读取器也支持「带 in-file MTP 尾部的 41 层几何」（`attention.compress_ratios` 按 trunk 40 层校验）。于是把 `trunk40` 的 40 层拆分张量 + 原分片 1 的 `blk.40.*`（30 个张量、566 MiB）合成 **41 层拆分布局**，原地写回 `Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf`（20,516,290,624 B，1051 张量），并保持头部字节长度不变、仅原地补齐 `split.count=2 / split.no=0 / split.tensors.count=1052`（分片 2 同步改为 1052）：
+
+- **Seppia**：`config.json` 的 `model` 指向分片 1，加 `--ple-path ...00002-of-00002.gguf`；原生 `MTP-3 (q4)` 照常启用（NLL 与原分片 1 精确一致：`1.642422` / `ppl 5.167672`）。
+- **Strata**：UI 配置 `--native` / `--native-dense-gguf` / `vision.model` 同样指向分片 1，`--ple-gguf` 指向分片 2；引擎按分片 1 of 2 校验通过。
+- **单一入口**：两引擎最终共用同一个文件名，不再需要 `unified-41.gguf` 或 NTFS 硬链接；`trunk40` 与旧 pack 已删除。
+- **pack 偏移**：新分片 1 的数据段起点比原 `trunk40` 晚 1984 B，故 `packs/qwen4-35b-a3b-ud-iq4_xs-unified/native_experts.txt` 仅把 `gate_off/up_off/down_off` 三列 +1984（其余文件硬链接复用，~0.8 GiB）；UI 配置的 `--pack` 与 `tokenizer` 同步指向该目录。
+
+物理磁盘占用 **31.43 GiB**（单份 dense 19.11 + PLE 10.73 + mmproj 0.84 + pack 0.75 + profile 0.08）。`model_service.py` 中的 `single_copy`（按需派生/清理 `trunk40`）已改为 `false`，仅作为回退机制保留；`sync` 动作仍可用于手动管理旧式派生视图。
+
 ---
 
 ### 4. 开机自启：任务计划程序
@@ -168,6 +183,7 @@ schtasks /Delete /TN "Seppia Model Server" /F
 - 若日志出现 `Seppia exited with code 3221225786`（`0xC000013A`，STATUS_CONTROL_C_EXIT）或临时终端会话报 `exit code 127`，说明承载它的控制台会话关闭时向进程组发了 Ctrl+C，不是模型或配置故障；用 `pythonw.exe` + `CREATE_NO_WINDOW` 后台启动或任务计划程序可避免。
 - 冷启动（重启电脑后首次）若用 `--ple-io mmap`，11.5 GB PLE 表会通过 page fault 推迟到首次推理，首请求 TTFT 可能变长；追求首请求稳定可改用 `--ple-io ram`（加载多约 50 s）。
 - **`context_length_exceeded` / 客户端 502 报错**：`/v1/models` 的 `max_model_len = ctx - 240`；先确认客户端连着当前 1M 实例而非旧的小上下文实例，或调小客户端上下文/开启新会话。
+- **VS Code Copilot `502 No BYOK model found for customendpoint/Local/...`**：模型名统一后，Copilot 记住的旧会话模型 ID 不在 `%APPDATA%\Code\User\chatLanguageModels.json` 的 `Local` 端点 `models` 列表里。可在该文件的 `Local.models` 中补一条同 URL 的旧 ID 别名（如在 `qwen4-35b-a3b-ud-iq4_xs` 之外保留 `qwen4-35b-a3b-compact`），或在 Copilot 模型选择器里改选 `qwen4-35b-a3b-ud-iq4_xs`；引擎会忽略请求体中的 `model`，统一以 `qwen4-35b-a3b-ud-iq4_xs` 应答。
 
 ---
 
